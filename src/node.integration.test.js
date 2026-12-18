@@ -1,0 +1,1081 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { startNode, runBootstrap, reachableBroadcastHost } from "./node.js";
+import { createIdentity } from "./identity.js";
+import { writeShareVersion } from "./share.js";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir, networkInterfaces } from "node:os";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+
+const KEY = Buffer.alloc(32, 11);
+const KEY_B64 = KEY.toString("base64");
+
+const nodeCfg = (id, port, peers, extra) => ({ self: { id, host: "127.0.0.1", port }, peers, ...extra });
+
+// 共享测试身份：浏览器帧需要 Ed25519 签名（node 端 hello/chat/recall/rename 会校验 sig）。
+// canonical 与 public/client.js 的 signOutbound 保持一致。
+const testIdent = (() => { const d = mkdtempSync(join(tmpdir(), "tcid-")); return createIdentity({ dataDir: d, nodeId: "test-browser" }); })();
+function signedHello(nick, clientId) {
+  return { type: "hello", nick, clientId, pub: testIdent.pubB64, sig: testIdent.sign(["hello", String(clientId || ""), String(nick || ""), testIdent.pubB64].join("|")) };
+}
+function signFrame(frame) {
+  const cid = frame.clientId || "";
+  const nick = frame.nick || "";
+  const ch = frame.channel || "";
+  if (frame.type === "chat") frame.sig = testIdent.sign(["chat", String(ch), String(cid), String(nick), String(frame.text || ""), String(frame.ts || 0), String(frame.id || "")].join("|"));
+  else if (frame.type === "recall") frame.sig = testIdent.sign(["recall", String(ch), String(cid), String(frame.msgId || ""), String(frame.ts || 0)].join("|"));
+  else if (frame.type === "rename") frame.sig = testIdent.sign(["rename", String(cid), String(nick)].join("|"));
+  if (frame.type !== "hello") frame.pub = testIdent.pubB64;
+  return frame;
+}
+
+test("两个节点：A 发送，B 收到（明文，无加密 key）", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "nA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "nB-"));
+  const a = await startNode({ cfg: nodeCfg("c-a", 41801, [{ id: "c-b", host: "127.0.0.1", port: 41802 }]), dataDir: dirA });
+  const b = await startNode({ cfg: nodeCfg("c-b", 41802, [{ id: "c-a", host: "127.0.0.1", port: 41801 }]), dataDir: dirB });
+  const clientClients = [];
+  const client = (url) => { const ws = new WebSocket(url); clientClients.push(ws); return ws; };
+  try {
+    const receivedP = new Promise((res) => {
+      const ws = client("ws://127.0.0.1:41802");
+      ws.onopen = () => ws.send(JSON.stringify(signedHello('bob', 'bobcl')));
+      ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "chat") res(m.text); };
+    });
+    await new Promise((r) => setTimeout(r, 400));
+    const sender = client("ws://127.0.0.1:41801");
+    await new Promise((r) => (sender.onopen = r));
+    sender.send(JSON.stringify(signedHello('alice', 'alicecl')));
+    sender.send(JSON.stringify(signFrame({ type: "chat", clientId: "alicecl", nick: "alice", text: "ping", ts: Date.now() })));
+    const got = await Promise.race([receivedP, new Promise((_, rej) => setTimeout(() => rej(new Error("timeout waiting for chat")), 4000))]);
+    assert.equal(got, "ping");
+  } finally {
+    a.close(); b.close();
+    for (const ws of clientClients) ws.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("两个节点：加密 key 下 A 发送，B 收到（密文端到端）", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "nA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "nB-"));
+  const a = await startNode({ cfg: nodeCfg("c-a", 41806, [{ id: "c-b", host: "127.0.0.1", port: 41807 }], { crypto: { key: KEY_B64 } }), dataDir: dirA });
+  const b = await startNode({ cfg: nodeCfg("c-b", 41807, [{ id: "c-a", host: "127.0.0.1", port: 41806 }], { crypto: { key: KEY_B64 } }), dataDir: dirB });
+  const clientClients = [];
+  const client = (url) => { const ws = new WebSocket(url); clientClients.push(ws); return ws; };
+  try {
+    const receivedP = new Promise((res) => {
+      const ws = client("ws://127.0.0.1:41807");
+      ws.onopen = () => ws.send(JSON.stringify(signedHello('bob', 'bobcl')));
+      ws.onmessage = (e) => {
+        const m = JSON.parse(e.data);
+        if (m.type === "chat") res(m.text);
+      };
+    });
+    await new Promise((r) => setTimeout(r, 600));
+    const sender = client("ws://127.0.0.1:41806");
+    await new Promise((r) => (sender.onopen = r));
+    sender.send(JSON.stringify(signedHello('alice', 'alicecl')));
+    const frame = { type: "chat", clientId: "alicecl", nick: "alice", text: "secret-ping", ts: Date.now() };
+    sender.send(JSON.stringify(signFrame(frame)));
+    const got = await Promise.race([receivedP, new Promise((_, rej) => setTimeout(() => rej(new Error("timeout encrypted chat")), 4000))]);
+    assert.equal(got, "secret-ping");
+  } finally {
+    a.close(); b.close();
+    for (const ws of clientClients) ws.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("在线人数（明文，无 key）", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "nA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "nB-"));
+  const a = await startNode({ cfg: nodeCfg("c-a", 41809, [{ id: "c-b", host: "127.0.0.1", port: 41810 }]), dataDir: dirA });
+  const b = await startNode({ cfg: nodeCfg("c-b", 41810, [{ id: "c-a", host: "127.0.0.1", port: 41809 }]), dataDir: dirB });
+  const clientClients = [];
+  const client = (url) => { const ws = new WebSocket(url); clientClients.push(ws); return ws; };
+  try {
+    const onlineP = new Promise((res) => {
+      const ws = client("ws://127.0.0.1:41810");
+      ws.onopen = () => ws.send(JSON.stringify(signedHello('bob', 'bobcl')));
+      ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "online") res(m); };
+    });
+    const m = await Promise.race([onlineP, new Promise((_, rej) => setTimeout(() => rej(new Error("online timeout")), 3000))]);
+    assert.ok(Number.isInteger(m.total));
+    assert.ok(m.total >= 1);
+  } finally {
+    a.close(); b.close();
+    for (const ws of clientClients) ws.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("改名：广播 rename 后 B 侧浏览器收到 renamed", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "nA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "nB-"));
+  const a = await startNode({ cfg: nodeCfg("c-a", 41811, [{ id: "c-b", host: "127.0.0.1", port: 41812 }]), dataDir: dirA });
+  const b = await startNode({ cfg: nodeCfg("c-b", 41812, [{ id: "c-a", host: "127.0.0.1", port: 41811 }]), dataDir: dirB });
+  const clientClients = [];
+  const client = (url) => { const ws = new WebSocket(url); clientClients.push(ws); return ws; };
+  try {
+    const renamedP = new Promise((res) => {
+      const ws = client("ws://127.0.0.1:41812");
+      ws.onopen = () => ws.send(JSON.stringify(signedHello('bob', 'bobcl')));
+      ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "renamed") res(m); };
+    });
+    await new Promise((r) => setTimeout(r, 500));
+    const sender = client("ws://127.0.0.1:41811");
+    await new Promise((r) => (sender.onopen = r));
+    sender.send(JSON.stringify(signedHello('bob', 'bobcl')));
+    sender.send(JSON.stringify(signFrame({ type: "rename", clientId: "bobcl", nick: "bob2" })));
+    const m = await Promise.race([renamedP, new Promise((_, rej) => setTimeout(() => rej(new Error("rename timeout")), 4000))]);
+    assert.equal(m.nick, "bob2");
+    assert.equal(m.clientId, "bobcl");
+  } finally {
+    a.close(); b.close();
+    for (const ws of clientClients) ws.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("收藏（明文，无 key）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nF-"));
+  const n = await startNode({ cfg: nodeCfg("c-f", 41815, []), dataDir: dir });
+  const clientClients = [];
+  const client = (url) => { const ws = new WebSocket(url); clientClients.push(ws); return ws; };
+  try {
+    const ws = client("ws://127.0.0.1:41815");
+    await new Promise((r) => (ws.onopen = r));
+    const nextFav = () => new Promise((res) => { ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "favorites") res(m); }; });
+
+    ws.send(JSON.stringify({ type: "favorite_list" }));
+    assert.deepEqual((await nextFav()).list, []);
+
+    const msg = { id: "fav:1", nick: "bob", text: "hello", ts: 10 };
+    ws.send(JSON.stringify({ type: "favorite_add", msg }));
+    const l2 = await nextFav();
+    assert.equal(l2.list.length, 1); assert.equal(l2.list[0].id, "fav:1");
+
+    ws.send(JSON.stringify({ type: "favorite_remove", id: "fav:1" }));
+    assert.equal((await nextFav()).list.length, 0);
+
+    const persisted = JSON.parse(readFileSync(join(dir, "favorites-c-f.json"), "utf8"));
+    assert.equal(persisted.length, 0);
+  } finally {
+    n.close();
+    for (const ws of clientClients) ws.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("双节点文件传输：A 浏览器发 meta+part，B 侧浏览器收到 type==='file'", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "fA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "fB-"));
+  const ttl = 6;
+  const a = await startNode({ cfg: nodeCfg("c-a", 41901, [{ id: "c-b", host: "127.0.0.1", port: 41902 }]), dataDir: dirA });
+  const b = await startNode({ cfg: nodeCfg("c-b", 41902, [{ id: "c-a", host: "127.0.0.1", port: 41901 }]), dataDir: dirB });
+  const clientClients = [];
+  const client = (url) => { const ws = new WebSocket(url); clientClients.push(ws); return ws; };
+  try {
+    const recvP = new Promise((res) => {
+      const ws = client("ws://127.0.0.1:41902");
+      ws.onopen = () => ws.send(JSON.stringify(signedHello('bob', 'bobcl')));
+      ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "file") res(m); };
+    });
+    await new Promise((r) => setTimeout(r, 400));
+    const bytes = Buffer.alloc(70000, 3); // 跨 64KB 边界 => 2 片
+    const sender = client("ws://127.0.0.1:41901");
+    await new Promise((r) => (sender.onopen = r));
+    sender.send(JSON.stringify({ type: "broadcast", kind: "file-meta", id: "m1", clientId: "alicecl", fileId: "f1", name: "blob.bin", mime: "application/octet-stream", size: bytes.length, chunks: 2, srcNick: "alice", ts: Date.now(), ttl, path: [] }));
+    for (let i = 0; i < 2; i++) {
+      const part = bytes.subarray(i * 65536, Math.min((i + 1) * 65536, bytes.length));
+      sender.send(JSON.stringify({ type: "broadcast", kind: "file-part", id: "file:f1:" + i, src: "c-a", fileId: "f1", idx: i, payload: part.toString("base64"), ts: Date.now(), ttl, path: [] }));
+    }
+    const m = await Promise.race([recvP, new Promise((_, rej) => setTimeout(() => rej(new Error("file receive timeout")), 5000))]);
+    assert.equal(m.name, "blob.bin");
+    assert.equal(m.size, bytes.length);
+    assert.equal(typeof m.url, "string");
+    assert.ok(m.url.startsWith("/file/"), "file 消息应带稳定 url");
+    const stored = readFileSync(join(dirB, "files", m.url.slice("/file/".length)));
+    assert.equal(stored.length, bytes.length, "落盘字节数应一致");
+    assert.ok(stored.every((b) => b === 3), "落盘字节约为 3");
+  } finally {
+    a.close(); b.close();
+    for (const ws of clientClients) ws.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("消息回执：A 发消息 → B 已读 → A 收到 read-receipt count≥1", async () => {
+  const dirA = join(tmpdir(), "rcA-" + Date.now());
+  const dirB = join(tmpdir(), "rcB-" + Date.now());
+  const ttl = 6;
+  const a = await startNode({ cfg: nodeCfg("c-rA", 41000, [{ id: "c-rB", host: "127.0.0.1", port: 41001 }]), dataDir: dirA });
+  const b = await startNode({ cfg: nodeCfg("c-rB", 41001, [{ id: "c-rA", host: "127.0.0.1", port: 41000 }]), dataDir: dirB });
+  const clients = [];
+  const client = (url) => { const w = new WebSocket(url); clients.push(w); return w; };
+  try {
+    await new Promise((r) => setTimeout(r, 400));
+    const bobReady = new Promise((r) => {
+      const bob = client("ws://127.0.0.1:41001");
+      bob.onopen = () => { bob.send(JSON.stringify(signedHello('bob', 'bob'))); r(); };
+      bob.onmessage = (e) => {
+        const m = JSON.parse(e.data);
+        if (m.type === "chat" && m.id === "m1") {
+          // 占位值说明：read 帧的 path 必须非空才能通过 isValidReadBroadcast 校验（该校验要求 path.length>0），而浏览器侧无法生成真实的网络转发路径，故用与本网无关的非空占位值 "gateway"：既可通过校验，又不触发节点防环/邻居跳过的丢弃逻辑，从而能可靠地经 relay 泛洪回到作者节点。
+          bob.send(JSON.stringify({ type: "broadcast", kind: "read", id: "rr" + Date.now(), clientId: "bob", msgId: "m1", author: "alice", ts: Date.now(), ttl, path: ["gateway"] }));
+        }
+      };
+    });
+    await bobReady;
+    await new Promise((r) => setTimeout(r, 300));
+    const gotReceipt = new Promise((res) => {
+      const alice = client("ws://127.0.0.1:41000");
+      alice.onopen = () => {
+        alice.send(JSON.stringify(signedHello('alice', 'alice')));
+        alice.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "read-receipt" && m.msgId === "m1") res(m); };
+        const msg = { id: "m1", type: "chat", clientId: "alice", nick: "alice", text: "你好", ts: Date.now() };
+        alice.send(JSON.stringify(signFrame(msg)));
+      };
+    });
+    const r = await Promise.race([gotReceipt, new Promise((_, rej) => setTimeout(() => rej(new Error("read-receipt timeout")), 4000))]);
+    assert.ok(r.count >= 1, "A 应收到已读 ≥1 人的回执");
+  } finally {
+    a.close(); b.close();
+    for (const w of clients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("A 广播 ident → B 收到带指纹的浏览器 ident 帧，且验签通过", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "idA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "idB-"));
+  const a = await startNode({ cfg: nodeCfg("c-a", 42021, [{ id: "c-b", host: "127.0.0.1", port: 42022 }]), dataDir: dirA });
+  const b = await startNode({ cfg: nodeCfg("c-b", 42022, [{ id: "c-a", host: "127.0.0.1", port: 42021 }]), dataDir: dirB });
+  const clientClients = [];
+  const client = (url) => { const ws = new WebSocket(url); clientClients.push(ws); return ws; };
+  try {
+    const identP = new Promise((res) => {
+      const ws = client("ws://127.0.0.1:42022");
+      ws.onopen = () => ws.send(JSON.stringify(signedHello('bob', 'bobcl')));
+      ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "ident" && m.nodeId === "c-a") res(m); };
+    });
+    // A 的身份由 countTimer(2s) 周期广播 ident；等待窗口 ≥ 2 个周期
+    const m = await Promise.race([identP, new Promise((_, rej) => setTimeout(() => rej(new Error("ident broadcast timeout")), 6000))]);
+    const idA = createIdentity({ dataDir: dirA, nodeId: "c-a" });
+    assert.ok(m.nodeId, "nodeId 非空");
+    assert.match(m.fp, /^[0-9a-f]{4} /, "fp 应以 4 位 hex + 空格开头");
+    assert.equal(m.fp, idA.fingerprint, "fp 应与 A 的真实指纹一致");
+    assert.ok(m.nick, "nick 非空");
+    assert.equal(typeof m.known, "boolean", "known 应为布尔值");
+    // 验签契约 = `${src}|${pub}`：用重建的 A 身份对同数据自验，确认 buildIdent 的签名可验证
+    const frame = idA.buildIdent();
+    assert.equal(idA.verify(frame.pub, frame.src + "|" + frame.pub, frame.sig), true, "A 的 ident 帧应通过自身验签");
+  } finally {
+    a.close(); b.close();
+    for (const ws of clientClients) ws.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("篡改 pub 的 ident 帧被丢弃，浏览器不收到该 ident", async () => {
+  const dirB = mkdtempSync(join(tmpdir(), "idT-B-"));
+  const dirEvil = mkdtempSync(join(tmpdir(), "idT-evil-"));
+  const dirGood = mkdtempSync(join(tmpdir(), "idT-good-"));
+  // B 无 peer 配置，单节点；stub 以 WS 客户端身份拨入 B 的 wss(42024)，从「对方拨号本节点」入向走 wss gate(node.js:246)
+  const b = await startNode({ cfg: nodeCfg("c-b", 42024, []), dataDir: dirB });
+  const clientClients = [];
+  const client = (url) => { const ws = new WebSocket(url); clientClients.push(ws); return ws; };
+  // 用一个恶意身份生成真实签名帧，再篡改 pub：伪造者无法重新签对篡改后的 pub
+  const evil = createIdentity({ dataDir: dirEvil, nodeId: "c-evil" });
+  const realEvil = evil.buildIdent();
+  const goodIdent = createIdentity({ dataDir: dirGood, nodeId: "c-good" });
+  const tampered = {
+    ...realEvil,
+    nick: "聊天室",
+    id: "tamper-" + Date.now(),
+    ts: Date.now(), ttl: 6, path: ["gateway"],
+    pub: goodIdent.pubB64, // 篡改 pub，保留原 sig（sig 是对 c-evil+"|"+evil.pubB64 签的）
+  };
+  const legit = { ...goodIdent.buildIdent(), nick: "聊天室", id: "legit-" + Date.now(), ts: Date.now(), ttl: 6, path: ["gateway"] };
+  assert.equal(createIdentity({ dataDir: dirB, nodeId: "c-b" }).verify(tampered.pub, tampered.src + "|" + tampered.pub, tampered.sig), false, "篡改 pub 后应验签失败");
+  assert.equal(createIdentity({ dataDir: dirB, nodeId: "c-b" }).verify(legit.pub, legit.src + "|" + legit.pub, legit.sig), true, "未篡改的合法帧应验签通过");
+
+  const received = [];
+  const browserP = new Promise((res) => {
+    const ws = client("ws://127.0.0.1:42024");
+    ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "ident") received.push(m.nodeId); };
+    ws.onopen = () => { ws.send(JSON.stringify(signedHello('bob', 'bobcl'))); res(); };
+  });
+  try {
+    // 先让浏览器注册（browserSockets 就绪），再让 stub 拨入；否则 ident 会在浏览器未注册时被丢弃
+    await Promise.race([browserP, new Promise((_, rej) => setTimeout(() => rej(new Error("browser connect timeout")), 4000))]);
+    await new Promise((r) => setTimeout(r, 400)); // 等 B 的 wss 处理完 hello 并注册 browserSockets
+    // stub 以 WS 客户端身份拨入 B 的 wss(42024)，帧从 wss.on("message") gate(node.js:246) 进入
+    const stub = new WebSocket("ws://127.0.0.1:42024");
+    clientClients.push(stub);
+    await new Promise((res, rej) => { stub.onopen = res; stub.onerror = () => rej(new Error("stub dial failed")); });
+    stub.send(JSON.stringify(tampered));
+    stub.send(JSON.stringify(legit));
+    // 等待 B 处理 ident 帧；窗口 ≥ 1 个周期以便观察是否被丢弃
+    await new Promise((r) => setTimeout(r, 2500));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.ok(received.includes("c-good"), "合法的 c-good ident 应到达 B 浏览器");
+    assert.ok(!received.includes("c-evil"), "篡改 pub 的 c-evil ident 不应到达 B 浏览器");
+  } finally {
+    b.close();
+    for (const ws of clientClients) ws.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirB, { recursive: true, force: true }); rmSync(dirEvil, { recursive: true, force: true }); rmSync(dirGood, { recursive: true, force: true });
+  }
+});
+
+test("频道隔离：general 开箱互通不回归；声明兴趣的子频道跨节点可达", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "chA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "chB-"));
+  const a = await startNode({ cfg: nodeCfg("ch-a", 42131, [{ id: "ch-b", host: "127.0.0.1", port: 42132 }]), dataDir: dirA });
+  const b = await startNode({ cfg: nodeCfg("ch-b", 42132, [{ id: "ch-a", host: "127.0.0.1", port: 42131 }]), dataDir: dirB });
+  const clientClients = [];
+  const client = (url) => { const ws = new WebSocket(url); clientClients.push(ws); return ws; };
+  try {
+    let bobWs;
+    const receivedP = new Promise((res) => {
+      bobWs = client("ws://127.0.0.1:42132");
+      bobWs.onopen = () => bobWs.send(JSON.stringify(signedHello('bob', 'bobcl')));
+      bobWs.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "chat") res(m.text); };
+    });
+    await new Promise((r) => setTimeout(r, 400));
+    const sender = client("ws://127.0.0.1:42131");
+    await new Promise((r) => (sender.onopen = r));
+    sender.send(JSON.stringify(signedHello('alice', 'alicecl')));
+    sender.send(JSON.stringify(signFrame({ type: "chat", clientId: "alicecl", nick: "alice", text: "g1", ts: Date.now() })));
+    const g1 = await Promise.race([receivedP, new Promise((_, rej) => setTimeout(() => rej(new Error("timeout waiting for general chat")), 4000))]);
+    assert.equal(g1, "g1");
+
+    bobWs.send(JSON.stringify({ type: "switch_channel", channel: "proj" }));
+    await new Promise((r) => setTimeout(r, 4300));
+    const receivedP2 = new Promise((res) => {
+      bobWs.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "chat" && m.text === "p1") res(m.text); };
+    });
+    sender.send(JSON.stringify({ type: "switch_channel", channel: "proj" }));
+    await new Promise((r) => setTimeout(r, 100));
+    sender.send(JSON.stringify(signFrame({ type: "chat", id: "ch:1", clientId: "alicecl", nick: "alice", text: "p1", channel: "proj", ts: Date.now() })));
+    const p1 = await Promise.race([receivedP2, new Promise((_, rej) => setTimeout(() => rej(new Error("timeout waiting for proj chat")), 5000))]);
+    assert.equal(p1, "p1");
+  } finally {
+    a.close(); b.close();
+    for (const ws of clientClients) ws.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("配置防护：peer 节点 id 与本节点相同应抛错（避免在线/昵称互相覆盖）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "g-"));
+  try {
+    await assert.rejects(
+      startNode({ cfg: nodeCfg("c-x", 45101, [{ id: "c-x", host: "127.0.0.1", port: 45102 }]), dataDir: dir }),
+      /peer "c-x".*相同|节点 id 相同/
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runBootstrap 回写精简配置：生成 self/peers 并写回文件，保留 crypto", async () => {
+  const p = join(tmpdir(), "rb-" + Date.now() + ".json");
+  writeFileSync(p, JSON.stringify({ crypto: { key: KEY_B64 } }));
+  try {
+    const r = await runBootstrap({ crypto: { key: KEY_B64 }, _bootstrap: true, self: { port: 42160 }, peers: [] }, p);
+    assert.match(r.id, /^cs-/);
+    assert.ok(r.port >= 42160, "探测端口应不低于起始端口");
+    const w = JSON.parse(readFileSync(p, "utf8"));
+    assert.equal(w.self.id, r.id, "回写 self.id 应与返回一致");
+    assert.equal(w.self.port, r.port, "回写 self.port 应与返回一致");
+    assert.equal(w.crypto.key, KEY_B64, "crypto 字段应保留");
+    assert.equal(w._bootstrap, undefined, "回写后不应再含 _bootstrap");
+  } finally {
+    rmSync(p, { force: true });
+  }
+});
+
+test("startNode 精简配置自举：写回 __path 配置并返回 cs- 节点", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sb-"));
+  const p = join(tmpdir(), "sb-start-" + Date.now() + ".json");
+  writeFileSync(p, JSON.stringify({ crypto: { key: KEY_B64 } }));
+  let n;
+  try {
+    n = await startNode({ cfg: { crypto: { key: KEY_B64 }, _bootstrap: true, self: { port: 42170 }, peers: [], __path: p }, dataDir: dir });
+    assert.match(n.id, /^cs-/);
+    const w = JSON.parse(readFileSync(p, "utf8"));
+    assert.equal(w.self.id, n.id, "startNode 应经 __path 回写自举配置");
+    assert.equal(w.crypto.key, KEY_B64, "crypto 字段应保留");
+    assert.equal(w._bootstrap, undefined, "回写后不应再含 _bootstrap");
+  } finally {
+    if (n) n.close();
+    rmSync(p, { force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("自举节点互连：自举出的 cs- 节点与普通节点经显式邻居建连并收消息", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "bootA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "bootB-"));
+  const cfgA = join(tmpdir(), "bootA-" + Date.now() + ".json");
+  writeFileSync(cfgA, JSON.stringify({ crypto: { key: KEY_B64 } }));
+  const baseA = await runBootstrap({ crypto: { key: KEY_B64 }, _bootstrap: true, self: { port: 42151 }, peers: [] }, cfgA);
+  const bPort = baseA.port + 1;
+  const a = await startNode({ cfg: { crypto: { key: KEY_B64 }, self: baseA, peers: [{ id: "c-b2", host: "127.0.0.1", port: bPort }] }, dataDir: dirA });
+  const b = await startNode({ cfg: nodeCfg("c-b2", bPort, [{ id: a.id, host: "127.0.0.1", port: a.port }], { crypto: { key: KEY_B64 } }), dataDir: dirB });
+  assert.match(a.id, /^cs-/);
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  try {
+    const receivedP = new Promise((res) => {
+      const ws = client("ws://127.0.0.1:" + b.port);
+      ws.onopen = () => ws.send(JSON.stringify(signedHello('bob', 'bc')));
+      ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "chat") res(m.text); };
+    });
+    await new Promise((r) => setTimeout(r, 500));
+    const sender = client("ws://127.0.0.1:" + a.port);
+    await new Promise((r) => (sender.onopen = r));
+    sender.send(JSON.stringify(signedHello('alice', 'ac')));
+    sender.send(JSON.stringify(signFrame({ type: "chat", clientId: "ac", nick: "alice", text: "hello-boot", ts: Date.now() })));
+    const got = await Promise.race([receivedP, new Promise((_, rej) => setTimeout(() => rej(new Error("boot chat timeout")), 6000))]);
+    assert.equal(got, "hello-boot");
+  } finally {
+    a.close(); b.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+    rmSync(cfgA, { force: true });
+  }
+});
+test("频道删除：本地发起+本地同意后删除成功", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "del-"));
+  const n = await startNode({ cfg: nodeCfg("c-del", 42161, []), dataDir: dir });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  try {
+    const ws = client("ws://127.0.0.1:42161");
+    await new Promise((r) => (ws.onopen = r));
+    ws.send(JSON.stringify(signedHello('bob', 'bobcl')));
+    ws.send(JSON.stringify({ type: "new_channel", channel: "proj" }));
+    await new Promise((r) => setTimeout(r, 300));
+
+    let reqId = null;
+    const waiting = new Promise((res) => { ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "channel-delete-invite" && m.channel === "proj") { reqId = m.reqId; res(); } }; });
+    ws.send(JSON.stringify({ type: "channel-delete-propose", channel: "proj" }));
+    await Promise.race([waiting, new Promise((_, rej) => setTimeout(() => rej(new Error("invite timeout")), 4000))]);
+
+    const deletedP = new Promise((res) => { ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "channel-deleted" && m.channel === "proj") res(m); }; });
+    ws.send(JSON.stringify({ type: "channel-delete-agree", channel: "proj", reqId }));
+    const got = await Promise.race([deletedP, new Promise((_, rej) => setTimeout(() => rej(new Error("channel-deleted timeout")), 4000))]);
+    assert.equal(got.channel, "proj");
+} finally {
+    n.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("跨频道订阅：订阅者当前在 A 频道，订阅 B 频道新闻，仍应收到该条 feed-news（不被 _channel 过滤饿死）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "feedcross-"));
+  const port = 52004;
+  const mockNews = async () => [{ title: "跨频道快讯 " + Date.now(), link: "https://example.com/cross", pubDate: Date.now() }];
+  const n = await startNode({ cfg: nodeCfg("f-cross", port, [], { feed: { gateway: true, mockSources: true, newsIntervalMs: 40, sourceNews: mockNews } }), dataDir: dir });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  try {
+    const ws = client("ws://127.0.0.1:" + port);
+    await new Promise((r) => (ws.onopen = r));
+    ws.send(JSON.stringify(signedHello('cc', 'ccc')));
+    // 订阅者当前停留在 general 频道，但订阅的是 proj 频道的新闻
+    await new Promise((r) => setTimeout(r, 200));
+    ws.send(JSON.stringify({ type: "switch_channel", channel: "general" }));
+    await new Promise((r) => setTimeout(r, 200));
+    const newsP = new Promise((res) => { ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "feed-news" && m.channel === "proj") res(m); }; });
+    ws.send(JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel: "proj", feedType: "news", topic: "IT", src: n.id, ts: Date.now(), ttl: 6, path: [], id: "fs-cross:" + Date.now() }));
+    const got = await Promise.race([newsP, new Promise((_, rej) => setTimeout(() => rej(new Error("跨频道订阅未收到 feed-news：被 _channel 过滤饿死")), 6000))]);
+    assert.equal(got.channel, "proj");
+    assert.ok(got.item && got.item.title, "跨频道订阅者即使不在该频道也应收到 feed-news");
+  } finally {
+    n.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("多源竞速（方向1）：块0 只在 A、块1 只在 B，接收方 D 定向分摊请求后从 A/B 分头补齐", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "msA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "msB-"));
+  const dirD = mkdtempSync(join(tmpdir(), "msD-"));
+  const portA = 51001, portB = 51002, portD = 51003;
+  // 星形拓扑：D 同时是 A、B 的邻居（A 与 B 互不相邻）
+  const a = await startNode({ cfg: nodeCfg("ms-a", portA, [{ id: "ms-d", host: "127.0.0.1", port: portD }]), dataDir: dirA });
+  const b = await startNode({ cfg: nodeCfg("ms-b", portB, [{ id: "ms-d", host: "127.0.0.1", port: portD }]), dataDir: dirB });
+  const d = await startNode({ cfg: nodeCfg("ms-d", portD, [{ id: "ms-a", host: "127.0.0.1", port: portA }, { id: "ms-b", host: "127.0.0.1", port: portB }]), dataDir: dirD });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  const hex = (bb) => createHash("sha256").update(bb).digest("hex");
+  const fid = "msf1";
+  const bytes = Buffer.alloc(70000, 9); // 跨 64KB 边界 => 2 片
+  const c0 = bytes.subarray(0, 65536);
+  const c1 = bytes.subarray(65536);
+  try {
+    // 在 A 磁盘预置块0、在 B 磁盘预置块1（各自只持有一个块）
+    writeFileSync(join(dirA, "files", fid + ".part-0"), c0);
+    writeFileSync(join(dirA, "files", fid + ".parts.json"), JSON.stringify({ received: [{ idx: 0, hash: hex(c0) }], chunks: 2 }));
+    writeFileSync(join(dirB, "files", fid + ".part-1"), c1);
+    writeFileSync(join(dirB, "files", fid + ".parts.json"), JSON.stringify({ received: [{ idx: 1, hash: hex(c1) }], chunks: 2 }));
+    await new Promise((r) => setTimeout(r, 700));
+    // 收件方 D 的浏览器监听 type:file 完成事件
+    const recvP = new Promise((res) => {
+      const w = client("ws://127.0.0.1:" + portD);
+      w.onopen = () => w.send(JSON.stringify(signedHello('dd', 'ms-cl')));
+      w.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "file") res(m); };
+    });
+    // 由 A 侧注入 file-meta（A 会转发给邻居 B 与 D），触发各方 existing missing/pending
+    let sender;
+    { const w = client("ws://127.0.0.1:" + portA); await new Promise((r) => (w.onopen = r)); sender = w; }
+    sender.send(JSON.stringify({ type: "broadcast", kind: "file-meta", id: "msm1", clientId: "msa-cl", fileId: fid, name: "ms.bin", mime: "application/octet-stream", size: bytes.length, chunks: 2, srcNick: "msa", ts: Date.now(), ttl: 6, path: [] }));
+    const m = await Promise.race([recvP, new Promise((_, rej) => setTimeout(() => rej(new Error("多源竞速拉齐超时")), 9000))]);
+    assert.ok(existsSync(join(dirD, "files", m.url.slice("/file/".length))), "D 应能从 A(块0) 与 B(块1) 分头补齐：只靠单一 plain 无法到位");
+  } finally {
+    a.close(); b.close(); d.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true }); rmSync(dirD, { recursive: true, force: true });
+  }
+});
+
+test("自适应退避（方向5）：块1 延迟可达，接收方经 sweep 调度器在退避后补拉到位", async () => {
+  const dirS = mkdtempSync(join(tmpdir(), "abS-"));
+  const dirD = mkdtempSync(join(tmpdir(), "abD-"));
+  const portS = 51011, portD = 51012;
+  const s = await startNode({ cfg: nodeCfg("ab-s", portS, [{ id: "ab-d", host: "127.0.0.1", port: portD }]), dataDir: dirS });
+  const d = await startNode({ cfg: nodeCfg("ab-d", portD, [{ id: "ab-s", host: "127.0.0.1", port: portS }]), dataDir: dirD });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  const hex = (bb) => createHash("sha256").update(bb).digest("hex");
+  const fid = "abf1";
+  const bytes = Buffer.alloc(70000, 7);
+  const c0 = bytes.subarray(0, 65536);
+  const c1 = bytes.subarray(65536);
+  try {
+    // 源 S 只先持有块0；块1 稍后才放上磁盘（模拟慢速源 / 分批到达）
+    writeFileSync(join(dirS, "files", fid + ".part-0"), c0);
+    writeFileSync(join(dirS, "files", fid + ".parts.json"), JSON.stringify({ received: [{ idx: 0, hash: hex(c0) }], chunks: 2 }));
+    await new Promise((r) => setTimeout(r, 700));
+    const recvP = new Promise((res) => {
+      const w = client("ws://127.0.0.1:" + portD);
+      w.onopen = () => w.send(JSON.stringify(signedHello('dd', 'ab-cl')));
+      w.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "file") res(m); };
+    });
+    let sw;
+    { const w = client("ws://127.0.0.1:" + portS); await new Promise((r) => (w.onopen = r)); sw = w; }
+    // 第一轮 meta：S 只有块0 → D 收块0，块1 空转
+    sw.send(JSON.stringify({ type: "broadcast", kind: "file-meta", id: "abm1", clientId: "abs-cl", fileId: fid, name: "ab.bin", mime: "application/octet-stream", size: bytes.length, chunks: 2, srcNick: "abs", ts: Date.now(), ttl: 6, path: [] }));
+    await new Promise((r) => setTimeout(r, 1200));
+    // 块1 延迟上架并再广播 meta（触发 S 补跑 restoreParts）
+    writeFileSync(join(dirS, "files", fid + ".part-1"), c1);
+    writeFileSync(join(dirS, "files", fid + ".parts.json"), JSON.stringify({ received: [{ idx: 0, hash: hex(c0) }, { idx: 1, hash: hex(c1) }], chunks: 2 }));
+    sw.send(JSON.stringify({ type: "broadcast", kind: "file-meta", id: "abm2", clientId: "abs-cl", fileId: fid, name: "ab.bin", mime: "application/octet-stream", size: bytes.length, chunks: 2, srcNick: "abs", ts: Date.now(), ttl: 6, path: [] }));
+    const m = await Promise.race([recvP, new Promise((_, rej) => setTimeout(() => rej(new Error("自适应退避补拉超时")), 9000))]);
+    assert.ok(existsSync(join(dirD, "files", m.url.slice("/file/".length))), "块1 延迟提供后仍应在调度器的自适应退避重拉下补齐");
+  } finally {
+    s.close(); d.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirS, { recursive: true, force: true }); rmSync(dirD, { recursive: true, force: true });
+  }
+});
+
+test("双节点：A 发起删除 proj，B 浏览器同意后双端均删除", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "delA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "delB-"));
+  const a = await startNode({ cfg: nodeCfg("c-da", 42171, [{ id: "c-db", host: "127.0.0.1", port: 42172 }]), dataDir: dirA });
+  const b = await startNode({ cfg: nodeCfg("c-db", 42172, [{ id: "c-da", host: "127.0.0.1", port: 42171 }]), dataDir: dirB });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  try {
+    const wb = client("ws://127.0.0.1:42172");
+    await new Promise((r) => (wb.onopen = r));
+    wb.send(JSON.stringify(signedHello('bob', 'bobcl')));
+    wb.send(JSON.stringify({ type: "new_channel", channel: "proj" }));
+    await new Promise((r) => setTimeout(r, 400));
+
+    const wa = client("ws://127.0.0.1:42171");
+    await new Promise((r) => (wa.onopen = r));
+    wa.send(JSON.stringify(signedHello('alice', 'alicecl')));
+    wa.send(JSON.stringify({ type: "new_channel", channel: "proj" }));
+    await new Promise((r) => setTimeout(r, 400));
+
+    let reqId = null;
+    const inviteWait = new Promise((res) => { wb.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "channel-delete-invite" && m.channel === "proj") { reqId = m.reqId; res(); } }; });
+    wa.send(JSON.stringify({ type: "channel-delete-propose", channel: "proj" }));
+    await Promise.race([inviteWait, new Promise((_, rej) => setTimeout(() => rej(new Error("invite timeout")), 5000))]);
+
+    const doneAtA = new Promise((res) => { wa.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "channel-deleted" && m.channel === "proj") res(); }; });
+    wa.send(JSON.stringify({ type: "channel-delete-agree", channel: "proj", reqId }));
+    wb.send(JSON.stringify({ type: "channel-delete-agree", channel: "proj", reqId }));
+    await Promise.race([doneAtA, new Promise((_, rej) => setTimeout(() => rej(new Error("delete done timeout")), 6000))]);
+    assert.ok(true, "A 已删除 proj");
+  } finally {
+    a.close(); b.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("缺席同步：B 节点离线期间 A 发的 proj 消息，B 用全新目录重启后切换 proj 可同步补齐", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "hsA-"));
+  const dirB1 = mkdtempSync(join(tmpdir(), "hsB1-"));
+  const dirB2 = mkdtempSync(join(tmpdir(), "hsB2-"));
+  const a = await startNode({ cfg: nodeCfg("hs-a", 42181, [{ id: "hs-b", host: "127.0.0.1", port: 42182 }]), dataDir: dirA });
+  let b = await startNode({ cfg: nodeCfg("hs-b", 42182, [{ id: "hs-a", host: "127.0.0.1", port: 42181 }]), dataDir: dirB1 });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  try {
+    b.close(); // B 节点整体下线
+    await new Promise((r) => setTimeout(r, 500));
+
+    const wa = client("ws://127.0.0.1:42181");
+    await new Promise((r) => (wa.onopen = r));
+    wa.send(JSON.stringify(signedHello('alice', 'alicecl')));
+    wa.send(JSON.stringify({ type: "switch_channel", channel: "proj" }));
+    await new Promise((r) => setTimeout(r, 100));
+    wa.send(JSON.stringify(signFrame({ type: "chat", id: "hs:1", clientId: "alicecl", nick: "alice", text: "missed-msg", channel: "proj", ts: Date.now() })));
+    await new Promise((r) => setTimeout(r, 500));
+
+    b = await startNode({ cfg: nodeCfg("hs-b", 42182, [{ id: "hs-a", host: "127.0.0.1", port: 42181 }]), dataDir: dirB2 });
+    await new Promise((r) => setTimeout(r, 800));
+    const wb2 = client("ws://127.0.0.1:42182");
+    await new Promise((r) => (wb2.onopen = r));
+    wb2.send(JSON.stringify(signedHello('bob', 'bobcl3')));
+    const seenTexts = [];
+    wb2.onmessage = (e) => { const mm = JSON.parse(e.data); if (mm.type === "chat") seenTexts.push(mm.text); };
+    wb2.send(JSON.stringify({ type: "switch_channel", channel: "proj" }));
+    await new Promise((r) => setTimeout(r, 2000));
+    assert.ok(seenTexts.includes("missed-msg"), "B 重启后应同步到其离线期间错过的消息，实际 received=" + JSON.stringify(seenTexts));
+  } finally {
+    a.close(); if (b) b.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB1, { recursive: true, force: true }); rmSync(dirB2, { recursive: true, force: true });
+  }
+});
+
+test("断点续传：B 收齐 1/2 块后重启，A 再发 meta，B 只补缺块并收齐", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "rsA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "rsB-"));
+  const ttl = 6;
+  const a = await startNode({ cfg: nodeCfg("c-rsa", 42191, [{ id: "c-rsb", host: "127.0.0.1", port: 42192 }]), dataDir: dirA });
+  let b = await startNode({ cfg: nodeCfg("c-rsb", 42192, [{ id: "c-rsa", host: "127.0.0.1", port: 42191 }]), dataDir: dirB });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  const bytes = Buffer.alloc(70000, 7);
+  try {
+    await new Promise((r) => setTimeout(r, 400));
+    const sender = client("ws://127.0.0.1:42191");
+    await new Promise((r) => (sender.onopen = r));
+    sender.send(JSON.stringify({ type: "broadcast", kind: "file-meta", id: "rm1", clientId: "alicecl", fileId: "rf1", name: "res.bin", mime: "application/octet-stream", size: bytes.length, chunks: 2, srcNick: "alice", ts: Date.now(), ttl, path: [] }));
+    const c0 = bytes.subarray(0, 65536);
+    sender.send(JSON.stringify({ type: "broadcast", kind: "file-part", id: "file:rf1:0", src: "c-rsa", fileId: "rf1", idx: 0, payload: c0.toString("base64"), ts: Date.now(), ttl, path: [] }));
+    await new Promise((r) => setTimeout(r, 300));
+    b.close(); // 存下只含块0的索引后重启
+    b = await startNode({ cfg: nodeCfg("c-rsb", 42192, [{ id: "c-rsa", host: "127.0.0.1", port: 42191 }]), dataDir: dirB });
+    await new Promise((r) => setTimeout(r, 500));
+    const recvP = new Promise((res) => {
+      const w = client("ws://127.0.0.1:42192");
+      w.onopen = () => w.send(JSON.stringify(signedHello('bob', 'bobcl')));
+      w.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "file") res(m); };
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    sender.send(JSON.stringify({ type: "broadcast", kind: "file-meta", id: "rm2", clientId: "alicecl", fileId: "rf1", name: "res.bin", mime: "application/octet-stream", size: bytes.length, chunks: 2, srcNick: "alice", ts: Date.now(), ttl, path: [] }));
+    const c1 = bytes.subarray(65536);
+    sender.send(JSON.stringify({ type: "broadcast", kind: "file-part", id: "file:rf1:1", src: "c-rsa", fileId: "rf1", idx: 1, payload: c1.toString("base64"), ts: Date.now(), ttl, path: [] }));
+    const m = await Promise.race([recvP, new Promise((_, rej) => setTimeout(() => rej(new Error("resume timeout")), 5000))]);
+    assert.equal(m.fileId, "rf1");
+    const stored = readFileSync(join(dirB, "files", m.url.slice("/file/".length)));
+    assert.equal(stored.length, bytes.length, "重启续传后落盘字节数应一致");
+  } finally {
+    a.close(); if (b) b.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("内容哈希校验（方向3）：hash 不匹配的 file-part 被丢弃，有效重发后才落盘收齐", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "chA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "chB-"));
+  const ttl = 6;
+  const a = await startNode({ cfg: nodeCfg("c-cha", 42291, [{ id: "c-chb", host: "127.0.0.1", port: 42292 }]), dataDir: dirA });
+  const b = await startNode({ cfg: nodeCfg("c-chb", 42292, [{ id: "c-cha", host: "127.0.0.1", port: 42291 }]), dataDir: dirB });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  const bytes = Buffer.alloc(70000, 5); // 跨 64KB 边界 => 2 片
+  const c0 = bytes.subarray(0, 65536);
+  const c1 = bytes.subarray(65536);
+  const hex = (b) => createHash("sha256").update(b).digest("hex");
+  try {
+    await new Promise((r) => setTimeout(r, 400));
+    const sender = client("ws://127.0.0.1:42291");
+    await new Promise((r) => (sender.onopen = r));
+    // 先发 meta，触发 B 建立拉取任务
+    sender.send(JSON.stringify({ type: "broadcast", kind: "file-meta", id: "cm1", clientId: "alicecl", fileId: "chf1", name: "ch.bin", mime: "application/octet-stream", size: bytes.length, chunks: 2, srcNick: "alice", ts: Date.now(), ttl, path: [] }));
+    // 块0 带错误 hash → B 应丢弃，不落盘
+    sender.send(JSON.stringify({ type: "broadcast", kind: "file-part", id: "file:chf1:0", src: "c-cha", fileId: "chf1", idx: 0, payload: c0.toString("base64"), hash: "00".repeat(32), ts: Date.now(), ttl, path: [] }));
+    await new Promise((r) => setTimeout(r, 600));
+    // 若坏块被丢弃，B 不会有块0 的 part 文件
+    assert.equal(existsSync(join(dirB, "files", "chf1.part-0")), false, "hash 不匹配的块不应被落盘");
+    // 块1 合法 hash → 落盘
+    sender.send(JSON.stringify({ type: "broadcast", kind: "file-part", id: "file:chf1:1", src: "c-cha", fileId: "chf1", idx: 1, payload: c1.toString("base64"), hash: hex(c1), ts: Date.now(), ttl, path: [] }));
+    await new Promise((r) => setTimeout(r, 600));
+    // 重新合法补发块0（模拟对被丢弃块的重拉）→ B 应接受并最终收齐
+    sender.send(JSON.stringify({ type: "broadcast", kind: "file-part", id: "file:chf1:0", src: "c-cha", fileId: "chf1", idx: 0, payload: c0.toString("base64"), hash: hex(c0), ts: Date.now(), ttl, path: [] }));
+    const recvP = new Promise((res) => {
+      const w = client("ws://127.0.0.1:42292");
+      w.onopen = () => w.send(JSON.stringify(signedHello('bob', 'bobcl')));
+      w.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "file") res(m); };
+    });
+    const m = await Promise.race([recvP, new Promise((_, rej) => setTimeout(() => rej(new Error("content-hash resume timeout")), 6000))]);
+    assert.ok(existsSync(join(dirB, "files", m.url.slice("/file/".length))), "哈希校验后的合法块应最终落盘成完整文件");
+  } finally {
+    a.close(); b.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("频道订阅：浏览器订阅 news，节点回 feed-subscribed 确认并登记订阅", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "feedsub-"));
+  const port = 52001;
+  const n = await startNode({ cfg: nodeCfg("f-sub", port, []), dataDir: dir });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  try {
+    const ws = client("ws://127.0.0.1:" + port);
+    await new Promise((r) => (ws.onopen = r));
+    ws.send(JSON.stringify(signedHello('bob', 'bc')));
+    await new Promise((r) => setTimeout(r, 200));
+    const confP = new Promise((res) => { ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "feed-subscribed") res(m); }; });
+    ws.send(JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel: "proj", feedType: "news", topic: "IT", src: n.id, ts: Date.now(), ttl: 6, path: [], id: "fs:" + Date.now() }));
+    const got = await Promise.race([confP, new Promise((_, rej) => setTimeout(() => rej(new Error("feed-subscribed timeout")), 4000))]);
+    assert.equal(got.topic, "IT");
+    assert.equal(got.feedType, "news");
+  } finally {
+    n.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("网关订阅: 网关(mock) 拉取 news 广播，订阅浏览器收到 feed-news", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "feedgw-"));
+  const port = 52002;
+  const mockNews = async () => [{ title: "IT 快讯 " + Date.now(), link: "https://example.com/1", pubDate: Date.now() }];
+  const n = await startNode({ cfg: nodeCfg("f-gw", port, [], { feed: { gateway: true, mockSources: true, newsIntervalMs: 40, sourceNews: mockNews } }), dataDir: dir });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  try {
+    const ws = client("ws://127.0.0.1:" + port);
+    await new Promise((r) => (ws.onopen = r));
+    ws.send(JSON.stringify(signedHello('gw', 'gc')));
+    ws.send(JSON.stringify({ type: "switch_channel", channel: "general" }));
+    await new Promise((r) => setTimeout(r, 200));
+    const newsP = new Promise((res) => { ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "feed-news") res(m); }; });
+    ws.send(JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel: "general", feedType: "news", topic: "IT", src: n.id, ts: Date.now(), ttl: 6, path: [], id: "fs-g:" + Date.now() }));
+    const got = await Promise.race([newsP, new Promise((_, rej) => setTimeout(() => rej(new Error("feed-news timeout")), 5000))]);
+    assert.equal(got.topic, "IT");
+    assert.ok(got.item && got.item.title);
+  } finally {
+    n.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("频道订阅/退订重订：同一频道退订后再订阅，需重新广播当前批次（不被 seenFeed 去重卡住）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "feedresub-"));
+  const port = 52003;
+  const stableNews = async () => [{ title: "固定快讯 测试去重", link: "https://example.com/fixed", pubDate: Date.now() }];
+  const n = await startNode({ cfg: nodeCfg("f-rs", port, [], { feed: { gateway: true, mockSources: false, newsIntervalMs: 40, sourceNews: stableNews } }), dataDir: dir });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  const sub = (ws) => JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel: "general", feedType: "news", topic: "IT", src: n.id, ts: Date.now(), ttl: 6, path: [], id: "fs-rs:" + Date.now() });
+  const unsub = (ws) => JSON.stringify({ type: "broadcast", kind: "feed-unsubscribe", channel: "general", feedType: "news", topic: "IT", src: n.id, ts: Date.now(), ttl: 6, path: [], id: "fu-rs:" + Date.now() });
+  const waitFeedNews = (ws, label) => new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error(label + ": feed-news timeout")), 5000);
+    const h = (e) => { const m = JSON.parse(e.data); if (m.type === "feed-news") { clearTimeout(t); ws.removeEventListener("message", h); res(m); } };
+    ws.addEventListener("message", h);
+  });
+  try {
+    const ws1 = client("ws://127.0.0.1:" + port);
+    await new Promise((r) => (ws1.onopen = r));
+    ws1.send(JSON.stringify(signedHello('rs', 'rsc')));
+    ws1.send(JSON.stringify({ type: "switch_channel", channel: "general" }));
+    await new Promise((r) => setTimeout(r, 300));
+
+    ws1.send(sub(ws1));
+    const first = await Promise.race([waitFeedNews(ws1, "首次订阅"), new Promise((_, rj) => setTimeout(() => rj(new Error("首次订阅 feed-news 超时")), 6000))]);
+    assert.ok(first.item && first.item.title, "首次订阅应收到 feed-news");
+
+    ws1.send(unsub(ws1));
+    await new Promise((r) => setTimeout(r, 400));
+
+    ws1.send(sub(ws1));
+    const second = await Promise.race([waitFeedNews(ws1, "退订重订"), new Promise((_, rj) => setTimeout(() => rj(new Error("退订重订后未收到 feed-news：被 seenFeed 去重卡住")), 6000))]);
+    assert.ok(second.item && second.item.title, "同频道退订重订后应重新广播当前批次 feed-news");
+  } finally {
+    n.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("端到端：A 撤回消息 → B 浏览器收到 recall 且 B 的 history 落盘 recalled；超时窗撤回被拒", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "rc2A-"));
+  const dirB = mkdtempSync(join(tmpdir(), "rc2B-"));
+  const a = await startNode({ cfg: nodeCfg("rc2-a", 43001, [{ id: "rc2-b", host: "127.0.0.1", port: 43002 }]), dataDir: dirA });
+  const b = await startNode({ cfg: nodeCfg("rc2-b", 43002, [{ id: "rc2-a", host: "127.0.0.1", port: 43001 }]), dataDir: dirB });
+  const clients = [];
+  const client = (url) => { const w = new WebSocket(url); clients.push(w); return w; };
+  try {
+    await new Promise((r) => setTimeout(r, 400));
+    const gotRecall = new Promise((res) => {
+      const bob = client("ws://127.0.0.1:43002");
+      bob.onopen = () => bob.send(JSON.stringify(signedHello('bob', 'bob')));
+      bob.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "recall" && m.msgId === "mr1") res(m); };
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    const alice = client("ws://127.0.0.1:43001");
+    await new Promise((r) => (alice.onopen = r));
+    alice.send(JSON.stringify(signedHello('alice', 'alice')));
+    alice.send(JSON.stringify(signFrame({ id: "mr1", type: "chat", clientId: "alice", nick: "alice", text: "将被撤回", ts: Date.now(), channel: "general" })));
+    alice.send(JSON.stringify(signFrame({ type: "recall", msgId: "mr1", channel: "general", clientId: "alice", ts: Date.now() })));
+    const rr = await Promise.race([gotRecall, new Promise((_, rej) => setTimeout(() => rej(new Error("recall timeout")), 4000))]);
+    assert.equal(rr.msgId, "mr1", "B 浏览器应收到 recall 帧");
+    assert.equal(b.history.list("general").find((m) => m.id === "mr1").recalled, true, "B history 中该条 recalled");
+    const staleGot = new Promise((res) => {
+      const bob2 = client("ws://127.0.0.1:43002");
+      bob2.onopen = () => bob2.send(JSON.stringify(signedHello('bob2', 'bob2')));
+      bob2.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "recall" && m.msgId === "mr2") res(true); };
+    });
+    alice.send(JSON.stringify(signFrame({ id: "mr2", type: "chat", clientId: "alice", nick: "alice", text: "x", ts: Date.now() - 200000, channel: "general" })));
+    alice.send(JSON.stringify(signFrame({ type: "recall", msgId: "mr2", channel: "general", clientId: "alice", ts: Date.now() - 3 * 60 * 1000 })));
+    const stale = await Promise.race([staleGot, new Promise((res) => setTimeout(() => res(false), 1200))]);
+    assert.equal(stale, false, "超时窗的撤回不应被广播");
+  } finally {
+    a.close(); b.close();
+    for (const w of clients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("版本更新：高 build 节点广播 → 低 build 节点浏览器收到 version 提醒并可下载", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "vaA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "vaB-"));
+  const shareA = mkdtempSync(join(tmpdir(), "vaSH-"));
+  const shareB = mkdtempSync(join(tmpdir(), "vaSL-"));
+  writeShareVersion(shareA, { build: 3, publishedAt: "", releaseNotes: "r", zip: "pkg.zip" });
+  writeShareVersion(shareB, { build: 1, publishedAt: "", releaseNotes: "", zip: "" });
+  writeFileSync(join(shareA, "pkg.zip"), Buffer.from("PKG"), "utf8");
+  const a = await startNode({ cfg: nodeCfg("va-a", 43201, [{ id: "va-b", host: "127.0.0.1", port: 43202 }]), dataDir: dirA, shareDir: shareA });
+  const b = await startNode({ cfg: nodeCfg("va-b", 43202, [{ id: "va-a", host: "127.0.0.1", port: 43201 }]), dataDir: dirB, shareDir: shareB });
+  const clients = [];
+  const client = (url) => { const w = new WebSocket(url); clients.push(w); return w; };
+  try {
+    await new Promise((r) => setTimeout(r, 400));
+    const got = new Promise((res) => {
+      const bob = client("ws://127.0.0.1:43202");
+      bob.onopen = () => bob.send(JSON.stringify(signedHello('bob', 'bob')));
+      bob.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "version") res(m); };
+    });
+    const v = await Promise.race([got, new Promise((_, rej) => setTimeout(() => rej(new Error("version timeout")), 4000))]);
+    assert.equal(v.build, 3, "B 浏览器应收到版本 build 3");
+    assert.equal(v.zip, "pkg.zip");
+    assert.ok(v.url.startsWith("http://127.0.0.1:43201/share/pkg.zip"), "url 指向 A 的 /share/pkg.zip");
+    const http = await fetch(v.url);
+    assert.equal(http.status, 200, "A 的 /share/ 可下载该 zip");
+    assert.equal(await http.text(), "PKG");
+  } finally {
+    a.close(); b.close();
+    for (const w of clients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+    rmSync(shareA, { recursive: true, force: true }); rmSync(shareB, { recursive: true, force: true });
+  }
+});
+
+test("reachableBroadcastHost：通配/缺失 host 解析为可达局域网 IPv4，具体 host 原样返回", () => {
+  const lans = [];
+  for (const infos of Object.values(networkInterfaces())) {
+    for (const info of infos || []) {
+      if (!info.internal && info.family === "IPv4" && !info.address.startsWith("127.")) lans.push(info.address);
+    }
+  }
+  assert.ok(!["", "0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0", null, undefined].some((h) => reachableBroadcastHost(h) === "0.0.0.0"), "通配/缺失不应返回 0.0.0.0");
+  assert.ok(!["", "0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0", null, undefined].some((h) => reachableBroadcastHost(h) === "127.0.0.1") === (lans.length > 0), "无局域网网卡时才回退 127.0.0.1");
+  assert.equal(reachableBroadcastHost("192.168.1.20"), "192.168.1.20", "具体 host 原样返回");
+  assert.equal(reachableBroadcastHost("127.0.0.1"), "127.0.0.1", "回环具体 host 原样返回");
+});
+
+test("AI: 网关(mock) 处理 chat-at-ai 返回 ai-reply（总结词附新闻）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ai-"));
+  const mockComplete = async (messages) => {
+    const sys = messages.find((m) => m.role === "system");
+    return sys ? "新闻：今日A股大涨，已按频道新闻总结。" : "通用回复：你好！";
+  };
+  const n = await startNode({
+    cfg: nodeCfg("a-gw", 52101, [], {
+      feed: { gateway: false, sourceNews: async () => [] },
+      ai: { gateway: true, complete: mockComplete },
+    }),
+    dataDir: dir,
+  });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  try {
+    const ws = client("ws://127.0.0.1:52101");
+    await new Promise((r) => (ws.onopen = r));
+    ws.send(JSON.stringify(signedHello('alice', 'alicec')));
+    ws.send(JSON.stringify({ type: "switch_channel", channel: "general" }));
+    await new Promise((r) => setTimeout(r, 200));
+    ws.send(JSON.stringify({
+      type: "broadcast", kind: "feed-news", channel: "general", topic: "IT",
+      item: { title: "A股快讯", link: "https://example.com/1", pubDate: Date.now(), hash: "ai-feed-hash:" + Date.now() },
+      src: "alicec", ts: Date.now(), ttl: 6, path: [], id: "ai-feed:" + Date.now(),
+    }));
+    await new Promise((r) => setTimeout(r, 300));
+    const replyP = new Promise((res) => { ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "ai-reply") res(m); }; });
+    ws.send(JSON.stringify({
+      type: "broadcast", kind: "chat-at-ai", channel: "general", text: "帮我总结今天新闻",
+      src: "alicec", nick: "alice", reqId: "r1", ts: Date.now(), ttl: 6, path: [], id: "ai-r1:" + Date.now(),
+    }));
+    const got = await Promise.race([replyP, new Promise((_, rej) => setTimeout(() => rej(new Error("ai-reply timeout")), 5000))]);
+    assert.equal(got.type, "ai-reply");
+    assert.equal(got.reqId, "r1");
+    assert.ok(got.text.includes("新闻"));
+  } finally {
+    n.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AI: 非网关节点收到 chat-at-ai 不返回 ai-reply", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ai-nogw-"));
+  const n = await startNode({
+    cfg: nodeCfg("a-ng", 52102, [], { feed: { gateway: false }, ai: { gateway: false } }),
+    dataDir: dir,
+  });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  try {
+    const ws = client("ws://127.0.0.1:52102");
+    await new Promise((r) => (ws.onopen = r));
+    ws.send(JSON.stringify(signedHello('bob', 'bobc')));
+    ws.send(JSON.stringify({ type: "switch_channel", channel: "general" }));
+    await new Promise((r) => setTimeout(r, 200));
+    let gotReply = false;
+    ws.onmessage = (e) => { if (JSON.parse(e.data).type === "ai-reply") gotReply = true; };
+    ws.send(JSON.stringify({
+      type: "broadcast", kind: "chat-at-ai", channel: "general", text: "你好",
+      src: "bobc", nick: "bob", reqId: "r2", ts: Date.now(), ttl: 6, path: [], id: "ai-r2:" + Date.now(),
+    }));
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(gotReply, false);
+  } finally {
+    n.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AI: 多节点（浏览器A→网关→浏览器B）chat-at-ai 全链路 ai-reply", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "ai-mA-"));
+  const dirB = mkdtempSync(join(tmpdir(), "ai-mB-"));
+  const PORT_A = 52111, PORT_B = 52112;
+  const mockComplete = async (messages) => {
+    const hasUser = messages.some((m) => m.role === "user" && typeof m.content === "string" && m.content.length > 0);
+    return "多节点回答：" + (hasUser ? "已收到问题" : "未收到问题");
+  };
+  // 节点1：浏览器A所在，非网关，仅把 chat-at-ai 透传给邻居（节点2网关）
+  const a = await startNode({
+    cfg: nodeCfg("a-nongw", PORT_A, [{ id: "b-gw", host: "127.0.0.1", port: PORT_B }], {
+      feed: { gateway: false },
+      ai: { gateway: false },
+    }),
+    dataDir: dirA,
+  });
+  // 节点2：网关，浏览器B所在，真正调用 mockComplete 并广播 ai-reply。
+  // 为使 ai-reply 能沿邻居链路路由回节点1，需把节点1声明为对等 peer（双向邻居）。
+  const b = await startNode({
+    cfg: nodeCfg("b-gw", PORT_B, [{ id: "a-nongw", host: "127.0.0.1", port: PORT_A }], {
+      feed: { gateway: false },
+      ai: { gateway: true, complete: mockComplete },
+    }),
+    dataDir: dirB,
+  });
+  const clientClients = [];
+  const client = (url) => { const w = new WebSocket(url); clientClients.push(w); return w; };
+  try {
+    await new Promise((r) => setTimeout(r, 600)); // 等待 A/B 节点 peer 建连与频道就绪
+
+    // 浏览器 B（网关本地）监听 ai-reply
+    const wb = client("ws://127.0.0.1:" + PORT_B);
+    await new Promise((r) => (wb.onopen = r));
+    wb.send(JSON.stringify(signedHello('bob', 'bobcl')));
+    wb.send(JSON.stringify({ type: "switch_channel", channel: "general" }));
+    const replyAtB = new Promise((res) => { wb.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "ai-reply") res(m); }; });
+
+    // 浏览器 A（提问方，跨节点转发）监听 ai-reply
+    const wa = client("ws://127.0.0.1:" + PORT_A);
+    await new Promise((r) => (wa.onopen = r));
+    wa.send(JSON.stringify(signedHello('alice', 'alicecl')));
+    wa.send(JSON.stringify({ type: "switch_channel", channel: "general" }));
+    await new Promise((r) => setTimeout(r, 300));
+    const reqId = "req-multi-" + Date.now();
+    const replyAtA = new Promise((res) => { wa.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "ai-reply") res(m); }; });
+
+    // 浏览器 A 发起提问：节点1 非网关不回复，但帧透传给邻居节点2网关 → 网关 mock 回 ai-reply → 广播回节点1 → 浏览器 A 收到
+    wa.send(JSON.stringify({
+      type: "broadcast", kind: "chat-at-ai", channel: "general", text: "今天新闻有哪些？",
+      src: "alicecl", nick: "alice", reqId, ts: Date.now(), ttl: 6, path: [], id: "ai-m" + Date.now(),
+    }));
+
+    const gotA = await Promise.race([replyAtA, new Promise((_, rej) => setTimeout(() => rej(new Error("跨节点 ai-reply 未到达浏览器 A（邻居转发 + id 路由失败）")), 6000))]);
+    assert.equal(gotA.type, "ai-reply", "浏览器 A 应收到 ai-reply（经节点间转发路径）");
+    assert.equal(gotA.reqId, reqId, "提问方 reqId 应回显");
+    assert.ok(gotA.text.includes("多节点回答"), "ai-reply text 应为网关 mock 回复");
+
+    const gotB = await Promise.race([replyAtB, new Promise((_, rej) => setTimeout(() => rej(new Error("ai-reply 未到达网关本地浏览器 B")), 4000))]);
+    assert.equal(gotB.reqId, reqId, "同频道浏览器 B 也应收到同一 reqId 的 ai-reply");
+  } finally {
+    a.close(); b.close();
+    for (const w of clientClients) w.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>局域网 P2P 聊天室</title>
+<link rel="stylesheet" href="style.css?v=1">
+</head>
+<body>
+<header>
+  <div id="conn">未连接</div>
+  <div id="self">昵称: <span id="myNick" title="点击修改昵称"></span></div>
+  <div id="online">在线 0 人</div>
+  <div id="users">伙伴: <span id="userList"></span></div>
+  <div id="identities"></div>
+  <div id="disclaimer" class="hidden">⚠️ 当前会话包含未知身份的节点，请谨慎共享敏感信息 <button id="disclaimOK">知道了</button></div>
+  <button id="vUpdate" class="hidden">🔄 新版本</button>
+</header>
+<div id="fileProgress" class="hidden"></div>
+<section id="channelBar">
+  <button id="channelNew" title="新建频道">＋ 频道</button>
+  <div id="channelList"></div>
+</section>
+<section id="feedBar">
+  <div class="feedrow">
+    <input id="feedTopic" placeholder="订阅: IT / 财经 / 600519" autocomplete="off">
+    <button id="feedAdd">订阅</button>
+    <button id="feedClear">全部退订</button>
+    <button id="feedConfig">⚙ 源配置</button>
+  </div>
+  <div id="feedList"></div>
+</section>
+<main id="messages"></main>
+<footer>
+  <div class="toolbar">
+    <div class="toolit">
+      <button id="favToggle" title="收藏夹">★</button>
+      <div id="favPanel" class="hidden">
+        <h4>收藏夹</h4>
+        <div id="favList"></div>
+      </div>
+    </div>
+    <div class="toolit">
+      <button id="emojiBtn" title="选择表情">😊</button>
+      <div id="emojiPanel" class="hidden">
+        <div class="emoji-tabs">
+          <button id="emojiTabDef" class="emoji-tab active">默认</button>
+          <button id="emojiTabCustom" class="emoji-tab">自定义表情包</button>
+        </div>
+        <div class="emoji-body">
+          <div id="emojiGridDef" class="emoji-grid"></div>
+          <div id="emojiGridCustom" class="emoji-grid hidden">
+            <button id="customEmojiUpload" class="custom-emoji-add" title="添加自定义表情">＋</button>
+            <div id="customEmojiList" class="custom-emoji-list"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <button id="fileBtn" title="发送文件">📎</button>
+    <button id="imgBtn" title="发送图片">🖼</button>
+    <button id="shotBtn" title="截图发送">📷</button>
+    <div class="toolit">
+      <button id="colorBtn" title="外观设置">🎨</button>
+      <div id="colorPanel" class="hidden">
+        <label>聊天区底色 <input type="color" id="chatBgColor" value="#fafafa"></label>
+        <label>对方气泡色 <input type="color" id="peerBubColor" value="#f1f8f4"></label>
+        <label>我的气泡色 <input type="color" id="ownBubColor" value="#bbdefb"></label>
+        <button id="bgUploadBtn">背景图片</button>
+        <button id="bgClearBtn">移除背景</button>
+      </div>
+    </div>
+    <input type="file" id="imgInput" accept="image/*" hidden>
+    <input type="file" id="fileInput" hidden>
+    <input type="file" id="bgInput" accept="image/*" hidden>
+  </div>
+  <div id="quoteBar" class="hidden">
+    <span id="quoteText"></span>
+    <button id="quoteCancel" title="取消引用">✕</button>
+  </div>
+  <div class="inputrow">
+    <textarea id="input" rows="2" placeholder="输入消息，Enter 发送，Shift+Enter 换行" autocomplete="off"></textarea>
+    <button id="send">发送</button>
+  </div>
+</footer>
+<div id="feedConfigModal" class="hidden">
+  <div class="fcm-box">
+    <div class="fcm-title">频道新闻源配置（#<span id="fcmChannel"></span>）</div>
+    <label>新闻源 URL<input id="fcmUrl" type="text" placeholder="https://www.example.com/rss/" autocomplete="off"></label>
+    <label>解析方式
+      <select id="fcmParser">
+        <option value="rss">RSS / XML（&lt;item&gt; 抽 title/link/description）</option>
+        <option value="csdn">CSDN 博客列表（article/details + h4）</option>
+        <option value="jin10">金十快讯（flash-api.get_flash_list JSON）</option>
+      </select>
+    </label>
+    <div id="fcmStatus"></div>
+    <div class="fcm-actions">
+      <button id="fcmTest">测试解析</button>
+      <button id="fcmSave">保存</button>
+      <button id="fcmReset">重置为默认</button>
+      <button id="fcmClose">关闭</button>
+    </div>
+  </div>
+</div>
+<div id="ctxMenu" class="hidden"><button id="ctxQuote">引用/回复</button><button id="ctxEmoji" class="hidden">收藏为自定义表情</button><button id="ctxRecall" class="hidden">撤回</button></div>
+<div id="lightbox" class="hidden"><img id="lightboxImg" alt=""></div>
+<div id="modalOverlay" class="hidden">
+  <div id="modal" role="dialog" aria-modal="true">
+    <div id="modalTitle"></div>
+    <div id="modalMessage"></div>
+    <div id="modalChips"></div>
+    <input id="modalInput" type="text" autocomplete="off">
+    <div id="modalActions">
+      <button id="modalCancel"></button>
+      <button id="modalOk"></button>
+    </div>
+  </div>
+</div>
+<div id="toastHost"></div>
+<script src="db.js"></script>
+<script src="offline.js"></script>
+<script src="vendor/html-to-image.js"></script>
+<script src="screenshot.js"></script>
+<script src="ed25519.js"></script>
+<script src="client.js?v=2"></script>
+</body>
+</html>

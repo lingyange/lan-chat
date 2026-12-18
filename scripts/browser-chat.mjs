@@ -1,0 +1,505 @@
+import assert from 'node:assert/strict';
+import { execFileSync, fork, spawn } from 'node:child_process';
+import { randomBytes, verify } from 'node:crypto';
+import dgram from 'node:dgram';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const host = '127.0.0.1';
+if (import.meta.main && process.send) {
+  // Fail closed before any multicast or wildcard bind, even on regression.
+  dgram.createSocket = () => assert.fail('unexpected discovery');
+  const listen = net.Server.prototype.listen;
+  net.Server.prototype.listen = function (port, addr, cb) {
+    assert.equal(addr, host);
+    return listen.call(this, port, addr, cb);
+  };
+  process.on('disconnect', () => process.exit());
+  const { startNode } = await import('../src/node.js');
+  const [cfg] = await once(process, 'message');
+  const node = await startNode({ cfg, listenHost: host, discoveryEnabled: false,
+    dataDir: cfg.self.id, shareDir: cfg.self.id + '-share', publicDir: join(import.meta.dirname, '../public') });
+  process.once('SIGTERM', () => {
+    node.close();
+    process.channel?.unref();
+  });
+  process.send('ready');
+} else if (import.meta.main) {
+  const args = process.argv.slice(2);
+  if (!args.length) {
+    await run();
+    await run(true);
+  } else {
+    assert(args[0] === '--soak' && (args.length === 1 || (args.length === 2 && args[1] === '--short')),
+      'usage: browser-chat.mjs [--soak [--short]]');
+    const mode = args.length === 2 ? 'short' : '24h';
+    await run(false, mode);
+    if (!process.exitCode) console.log('PASS soak ' + mode);
+  }
+}
+
+export function devtools(chrome, frameLimit = Infinity) {
+  const pending = new Map();
+  let failure, monitoring = false;
+  const disruptions = new Set(['Network.webSocketClosed', 'Network.webSocketFrameError',
+    'Network.webSocketCreated', 'Target.detachedFromTarget', 'Inspector.detached', 'Inspector.targetCrashed']);
+  function disconnect(error = Error('Chrome disconnected')) {
+    failure ??= error;
+    for (const finish of pending.values()) finish({ error: failure });
+  }
+  chrome.stdio[3].on('error', disconnect);
+  chrome.stdio[4].on('error', disconnect);
+  chrome.stdio[4].on('close', disconnect);
+  const frames = [];
+  const received = [];
+  let seq = 0, buffer = '';
+  chrome.stdio[4].setEncoding('utf8').on('data', chunk => {
+    const packets = (buffer + chunk).split('\0');
+    buffer = packets.pop();
+    try {
+      for (const packet of packets) {
+        const msg = JSON.parse(packet);
+        if (monitoring && disruptions.has(msg.method)) throw Error(`soak connection lost: ${msg.method}`);
+        if (msg.method === 'Network.webSocketFrameSent' || msg.method === 'Network.webSocketFrameReceived') {
+          const { opcode, payloadData } = msg.params.response;
+          if (opcode !== 1) continue;
+          const list = msg.method.endsWith('Sent') ? frames : received;
+          assert(list.length < frameLimit, 'CDP frame limit exceeded');
+          const frame = JSON.parse(payloadData);
+          if (monitoring && frame.type === 'hello') throw Error('soak unexpected hello');
+          list.push({ ...frame, session: msg.sessionId });
+        }
+        pending.get(msg.id)?.(msg);
+      }
+    } catch (error) {
+      disconnect(error);
+    }
+  });
+  return { frames, received,
+    monitor() { monitoring = true; },
+    check() { if (failure) throw failure; },
+    call(method, params = {}, sessionId) {
+    if (failure) return Promise.reject(failure);
+    return new Promise((resolve, reject) => {
+      const id = ++seq;
+      const timer = setTimeout(() => reject(Error('CDP timeout: ' + method)), 25000);
+      pending.set(id, msg => {
+        clearTimeout(timer);
+        pending.delete(id);
+        if (msg.error) reject(failure ?? Error(msg.error.message));
+        else resolve(msg.result);
+      });
+      chrome.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + '\0');
+    });
+  }};
+}
+
+async function until(label, check) {
+  const end = performance.now() + 15000;
+  do {
+    if (await check()) return;
+    await delay(100);
+  } while (performance.now() < end);
+  throw Error('timeout: ' + label);
+}
+
+async function openPage({ call, frames, received }, { id, port }, browserContextId) {
+  const { targetId } = await call('Target.createTarget', { url: 'about:blank', browserContextId });
+  const { sessionId } = await call('Target.attachToTarget', { targetId, flatten: true });
+  const cmd = (method, params) => call(method, params, sessionId);
+  await cmd('Network.enable');
+  await cmd('Page.navigate', { url: `http://${host}:${port}/` });
+  async function evaluate(expression) {
+    const { result, exceptionDetails } = await cmd('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    if (exceptionDetails) throw Error(id + ': ' + exceptionDetails.exception.description);
+    return result.value;
+  }
+  const wait = expr => until(id + ': ' + expr, () => evaluate(expr));
+  await wait('document.querySelector("#modalOk")?.getClientRects().length');
+  await evaluate(`document.querySelector('#modalInput').value='${id}'; document.querySelector('#modalOk').click()`);
+  const rows = () => evaluate(`[...document.querySelectorAll('#messages .msg[data-id]')].map(el => ({
+    id: el.dataset.id, text: el.querySelector('.content > span:not(.quote)')?.textContent,
+    quote: el.querySelector('.quote-body')?.textContent, author: el.querySelector('.quote-head')?.textContent,
+    target: el.querySelector('.quote')?.dataset.quoteId, state: el.querySelector('.state')?.textContent,
+    recalled: !!el.querySelector('.recalled') }))`);
+  return { id, rows, wait, evaluate, close: () => call('Target.closeTarget', { targetId }), frames: () => frames.filter(f => f.session === sessionId),
+    received: () => received.filter(f => f.session === sessionId),
+    outbox: () => evaluate(`new Promise((resolve, reject) => {
+      const open = indexedDB.open('lan-p2p-chat');
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const keys = open.result.transaction('outbox').objectStore('outbox').getAllKeys();
+        keys.onsuccess = () => resolve(keys.result);
+        keys.onerror = () => reject(keys.error);
+        open.result.close();
+      };
+    })`),
+    send: text => evaluate(`document.querySelector('#input').value=${JSON.stringify(text)}; document.querySelector('#send').click()`),
+    menu: (text, action) => evaluate(`{
+      const el = [...document.querySelectorAll('.content > span')].find(e => e.textContent === '${text}');
+      el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      const btn = document.querySelector('#ctx${action}');
+      if (!btn.getClientRects().length) throw Error('hidden ${action}');
+      btn.click();
+    }`) };
+}
+
+function checkSignature(m, hello) {
+  assert.equal(m.pub, hello.pub);
+  assert.equal(m.clientId, hello.clientId);
+  const fields = {
+    hello: [m.clientId, m.nick, m.pub],
+    chat: [m.channel, m.clientId, m.nick, m.text, m.ts, m.id],
+    recall: [m.channel, m.clientId, m.msgId, m.ts],
+  };
+  const key = { format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(m.pub, 'base64').toString('base64url') } };
+  assert(verify(null, Buffer.from([m.type, ...fields[m.type]].join('|')), key, Buffer.from(m.sig, 'base64')), m.type);
+}
+
+async function checkFiles(pages) {
+  const [sender] = pages;
+  const names = [];
+  for (let i = 1; i <= 100; i++) {
+    const name = `sample-${i}.bin`;
+    names.push(name);
+    const bytes = randomBytes(256 + i);
+    await sender.evaluate(`{
+      const input = document.querySelector('#fileInput');
+      const transfer = new DataTransfer();
+      const data = Uint8Array.from(atob('${bytes.toString('base64')}'), c => c.charCodeAt(0));
+      transfer.items.add(new File([data], '${name}', { type: 'application/octet-stream' }));
+      input.files = transfer.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }`);
+    await Promise.all(pages.map(async page => {
+      const link = `document.querySelector('#messages a.file[download="${name}"]')`;
+      await page.wait(`!!${link}`);
+      const actual = await page.evaluate(`(async () => {
+        const url = new URL(${link}.href);
+        if (url.origin !== location.origin || !url.pathname.startsWith('/file/')) throw Error(url.href);
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok) throw Error('${name}: ' + res.status);
+        return [...new Uint8Array(await res.arrayBuffer())];
+      })()`);
+      assert(Buffer.from(actual).equals(bytes), `${page.id}: ${name} content mismatch`);
+    }));
+  }
+  for (const page of pages) {
+    const files = await page.evaluate(`[...document.querySelectorAll('#messages a.file')].map(a => a.download)`);
+    assert.deepEqual(files.sort(), [...names].sort(), page.id);
+  }
+  console.log('PASS 100 sequential files, 300 byte comparisons');
+}
+
+// CDP offline mode may leave an established WebSocket connected.
+function browserLink(port) {
+  const sockets = new Set();
+  let blocked = false, rejected = 0;
+  const server = net.createServer(client => {
+    if (blocked) {
+      rejected++;
+      client.destroy();
+      return;
+    }
+    const upstream = net.connect(port, host);
+    const close = () => {
+      sockets.delete(client);
+      client.destroy();
+      upstream.destroy();
+    };
+    sockets.add(client);
+    client.on('error', close).on('close', close);
+    upstream.on('error', close).on('close', close);
+    client.pipe(upstream).pipe(client);
+  });
+  function disconnect() {
+    blocked = true;
+    for (const socket of sockets) socket.destroy();
+  }
+  return { server, disconnect, rejected: () => rejected, restore() { blocked = false; },
+    close() { disconnect(); server.close(); } };
+}
+
+async function soak(mode, pages, nodes, chrome, cdp) {
+  cdp.monitor();
+  const rounds = mode === 'short' ? 6 : 1440;
+  const interval = mode === 'short' ? 5000 : 60000;
+  const processes = [...nodes, chrome];
+  const pids = processes.map(p => p.pid);
+  const start = performance.now(), wall = Date.now();
+  let last = 0;
+  function elapsed() {
+    cdp.check();
+    const ms = performance.now() - start;
+    assert(Math.abs(Date.now() - wall - ms) < 2000, 'wall clock jump or suspend');
+    assert(ms - last < 5000, `heartbeat gap: ${ms - last} ms`);
+    for (const child of processes) assert(child.exitCode === null && child.signalCode === null && !child.killed, `lost pid ${child.pid}`);
+    last = ms;
+    return ms;
+  }
+  console.log(JSON.stringify({ time: new Date().toISOString(), mode, rounds, intervalMs: interval, pids }));
+  for (let i = 0; i < rounds; i++) {
+    const sender = pages[i % pages.length];
+    const text = `soak-${i + 1}`;
+    const sentAt = elapsed();
+    await sender.send(text);
+    const sent = () => sender.frames().find(m => m.type === 'chat' && m.text === text);
+    await until(text + ' send', sent);
+    const { id, clientId } = sent();
+    assert(id);
+    await until(text + ' persisted ACK', async () => sender.received().some(m =>
+      m.type === 'chat-ack' && m.id === id && m.clientId === clientId && m.storage === 'persisted') && !(await sender.outbox()).length);
+    await Promise.all(pages.map(p => until(`${p.id}: ${text}`, async () => {
+      elapsed();
+      return (await p.rows()).some(r => r.id === id && r.text === text);
+    })));
+    const deliveryMs = Math.round(elapsed() - sentAt);
+    // Keep checking both clocks through the final idle interval; never catch up missed rounds.
+    const deadline = (i + 1) * interval;
+    assert(elapsed() < deadline, `${text} missed deadline`);
+    while (elapsed() < deadline) await delay(Math.min(1000, deadline - last));
+    await Promise.all(pages.map(async p => {
+      const rows = await p.rows();
+      assert.equal(rows.length, i + 1, p.id);
+      assert.equal(new Set(rows.map(r => r.id)).size, rows.length, p.id);
+      assert.equal(new Set(rows.map(r => r.text)).size, rows.length, p.id);
+      assert(rows.some(r => r.id === id && r.text === text), p.id);
+      assert(await p.evaluate(`!!document.querySelector('#conn.ok') && document.querySelector('#online').textContent === '在线 3 人'`), p.id);
+    }));
+    // Drain only after all asynchronous sampling, without yielding between checks and reset.
+    cdp.check();
+    for (const p of pages) {
+      const chats = p.received().filter(m => m.type === 'chat');
+      assert.equal(chats.length, 1, `${p.id}: ${text} inbound`);
+      assert.equal(chats[0].id, id, p.id);
+      assert.equal(chats[0].text, text, p.id);
+    }
+    assert.equal(cdp.frames.filter(m => m.type === 'chat').length, 1, text);
+    cdp.frames.length = cdp.received.length = 0;
+    const stats = execFileSync('ps', ['-o', 'pid=,rss=', '-p', pids.join(',')], { encoding: 'utf8', timeout: 3000 });
+    const rss = new Map(stats.trim().split('\n').map(line => line.trim().split(/\s+/).map(Number)));
+    for (const pid of pids) assert(rss.get(pid) > 0, `missing RSS: ${pid}`);
+    console.log(JSON.stringify({ time: new Date().toISOString(), round: i + 1, rounds, sender: sender.id,
+      elapsedMs: Math.floor(elapsed()), deliveryMs, nodeRssKiB: nodes.map(n => rss.get(n.pid)),
+      chromeMainRssKiB: rss.get(chrome.pid), runnerRssKiB: Math.round(process.memoryUsage.rss() / 1024) }));
+  }
+}
+
+async function run(files = false, mode) {
+  const root = await mkdtemp(join(tmpdir(), 'lan-ui-'));
+  const children = new Set();
+  const env = { HOME: root, TMPDIR: root, PATH: '/usr/bin:/bin' };
+  const nodeEnv = { ...env, WIRE_SECRET: randomBytes(32).toString('hex'), STORAGE_PASSPHRASE: randomBytes(32).toString('hex') };
+  const peers = [];
+  function track(child) {
+    children.add(child);
+    child.once('close', () => children.delete(child));
+    return child;
+  }
+  async function start(self, neighbors = peers.filter(p => p !== self)) {
+    if (interrupted) throw Error(interrupted);
+    const child = track(fork(import.meta.filename, [], { cwd: root, env: nodeEnv, execArgv: [] }));
+    child.send({ self, peers: neighbors });
+    const [ready] = await Promise.race(['message', 'exit'].map(e => once(child, e, { signal: AbortSignal.timeout(10000) })));
+    assert.equal(ready, 'ready', self.id);
+    return child;
+  }
+  let chrome, interrupted, link;
+  const running = child => child.pid && child.exitCode === null && child.signalCode === null;
+  function shutdown(signal = 'SIGTERM') {
+    for (const child of children) {
+      if (!running(child) || (signal === 'SIGTERM' && child.killed)) continue;
+      if (signal === 'SIGKILL') console.error('cleanup SIGKILL', child.pid);
+      child.kill(signal);
+    }
+  }
+  function interrupt(signal) {
+    interrupted = signal;
+    process.exitCode = signal === 'SIGINT' ? 130 : 143;
+    shutdown();
+  }
+  process.on('SIGTERM', interrupt);
+  process.on('SIGINT', interrupt);
+  try {
+    for (const id of ['alice', 'bob', 'cara']) {
+      const socket = net.createServer().listen(0, host);
+      await once(socket, 'listening');
+      const port = socket.address().port;
+      await new Promise(resolve => socket.close(resolve));
+      if (!peers.some(p => p.port === port)) peers.push({ id, host, port });
+    }
+    assert.equal(peers.length, 3);
+    const nodes = [];
+    for (const peer of peers) nodes.push(await start(peer));
+    if (interrupted) throw Error(interrupted);
+    chrome = track(spawn(process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [
+      '--headless', '--remote-debugging-pipe', `--user-data-dir=${root}/chrome`, '--no-first-run',
+      '--use-mock-keychain', '--password-store=basic', '--no-default-browser-check', '--disable-background-networking', '--disable-component-update',
+      '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+      '--disable-background-timer-throttling', '--disable-renderer-backgrounding', 'about:blank',
+    ], { cwd: root, env, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] }));
+    await once(chrome, 'spawn');
+    const cdp = devtools(chrome, mode ? 4096 : Infinity);
+    const pages = [];
+    const targets = [...peers];
+    if (files) {
+      link = browserLink(peers[0].port);
+      link.server.listen(0, host);
+      await once(link.server, 'listening');
+      targets[0] = { ...peers[0], port: link.server.address().port };
+    }
+    for (const peer of targets) pages.push(await openPage(cdp, peer));
+    const [a, b, c] = pages;
+    const everyone = fn => Promise.all(pages.map(fn));
+    const delivered = text => everyone(p => until(`${p.id}: ${text}`, async () => (await p.rows()).some(r => r.text === text)));
+    await everyone(p => p.wait(`document.querySelector('#online').textContent === '在线 3 人'`));
+    if (mode) {
+      await soak(mode, pages, nodes, chrome, cdp);
+      return;
+    }
+    await a.send('first');
+    await delivered('first');
+    await until('first ACK', async () => !(await a.outbox()).length);
+    console.log('PASS online');
+    if (files) {
+      const hellos = () => a.frames().filter(m => m.type === 'hello').length;
+      const before = hellos();
+      let queuedId;
+      link.disconnect();
+      try {
+        await a.wait(`!document.querySelector('#conn.ok')`);
+        await a.send('offline');
+        await until('offline outbox', async () => (await a.outbox()).length === 1);
+        [queuedId] = await a.outbox();
+        await b.send('missed');
+        await until('other nodes online', async () => (await c.rows()).some(r => r.text === 'missed'));
+        await until('blocked reconnect', link.rejected);
+        assert(!(await a.rows()).some(r => r.text === 'missed'));
+        assert(!a.frames().some(m => m.text === 'offline'));
+      } finally {
+        link.restore();
+      }
+      await delivered('offline');
+      await delivered('missed');
+      assert(hellos() > before);
+      await until('offline ACK', async () => a.received().some(m => m.type === 'chat-ack' && m.id === queuedId && m.storage === 'persisted') && !(await a.outbox()).length);
+      await a.send('resumed');
+      await delivered('resumed');
+      const expected = ['first', 'offline', 'missed', 'resumed'].map(text => {
+        const sent = cdp.frames.filter(m => m.type === 'chat' && m.text === text);
+        assert.equal(sent.length, 1, text);
+        if (text === 'offline') assert.equal(sent[0].id, queuedId);
+        return [sent[0].id, text];
+      }).sort();
+      assert.equal(new Set(expected.map(([id]) => id)).size, 4);
+      const checkRows = () => everyone(async p => assert.deepEqual((await p.rows()).map(r => [r.id, r.text]).sort(), expected, p.id));
+      await checkRows();
+      console.log('PASS network recovery + bidirectional dedup');
+      await checkFiles(pages);
+      await checkRows();
+      return;
+    }
+    nodes[0].kill('SIGKILL');
+    await once(nodes[0], 'close');
+    await a.wait(`!document.querySelector('#conn.ok')`);
+    await a.send('queued');
+    await until('persistent queue', async () => (await a.rows()).some(r => r.text === 'queued' && r.state?.includes('暂存')));
+    assert(!a.frames().some(m => m.text === 'queued'));
+    const queued = (await a.rows()).find(r => r.text === 'queued').id;
+    assert.deepEqual(await a.outbox(), [queued]);
+    nodes[0] = await start(peers[0]);
+    await delivered('queued');
+    assert(a.frames().some(m => m.type === 'chat' && m.id === queued));
+    await until('queued ACK', async () => a.received().some(m => m.type === 'chat-ack' && m.id === queued && m.storage === 'persisted') && !(await a.outbox()).length);
+    console.log('PASS restart + outbox');
+    await b.menu('first', 'Quote');
+    await b.send('reply');
+    await delivered('reply');
+    const quote = b.frames().find(m => m.text === 'reply').quote;
+    assert.equal(quote.text, 'first', JSON.stringify(quote));
+    assert.equal(quote.nick, 'alice');
+    for (const page of pages) {
+      const rows = await page.rows();
+      const reply = rows.find(r => r.text === 'reply');
+      assert.equal(reply.quote, 'first', JSON.stringify(reply));
+      assert.equal(reply.target, rows.find(r => r.text === 'first').id);
+      assert.match(reply.author, /alice:/);
+    }
+    console.log('PASS quote');
+    await c.menu('queued', 'Quote');
+    await c.send('remove');
+    await delivered('remove');
+    for (const page of pages) assert.equal((await page.rows()).find(r => r.text === 'remove').target, queued);
+    const removed = (await c.rows()).find(r => r.text === 'remove').id;
+    await c.menu('remove', 'Recall');
+    await everyone(p => until(p.id + ' recall', async () => (await p.rows()).some(r => r.id === removed && r.recalled)));
+    console.log('PASS recall');
+    const ids = (await a.rows()).map(r => r.id).sort();
+    assert.equal(ids.length, 4);
+    assert.equal(new Set(ids).size, 4);
+    const keys = new Set();
+    for (const page of pages) {
+      const signed = page.frames().filter(m => ['hello', 'chat', 'recall'].includes(m.type));
+      assert.equal(signed[0].type, 'hello');
+      keys.add(signed[0].pub);
+      for (const m of signed) checkSignature(m, signed[0]);
+      assert(signed.some(m => m.type === 'chat'));
+      assert.deepEqual((await page.rows()).map(r => r.id).sort(), ids);
+    }
+    assert.equal(keys.size, 3);
+    assert(c.frames().some(m => m.type === 'recall' && m.msgId === removed));
+    console.log('PASS signatures + dedup');
+    await everyone(p => p.close());
+    await Promise.all(nodes.map(async node => {
+      node.kill('SIGKILL');
+      await once(node, 'close');
+    }));
+    await start(peers[0], []);
+    const { browserContextId } = await cdp.call('Target.createBrowserContext');
+    const fresh = await openPage(cdp, peers[0], browserContextId);
+    const replay = () => fresh.received().find(m => m.type === 'history');
+    await until('isolated history', replay);
+    const history = replay().messages;
+    assert.deepEqual(history.map(r => r.id).sort(), ids);
+    assert(history.find(r => r.id === removed).recalled);
+    assert.deepEqual(history.find(r => r.text === 'reply').quote, quote);
+    await until('fresh DOM', async () => (await fresh.rows()).length >= ids.length);
+    const restored = await fresh.rows();
+    assert.deepEqual(restored.map(r => r.id).sort(), ids);
+    const reply = restored.find(r => r.text === 'reply');
+    assert.equal(reply.quote, 'first');
+    assert.equal(reply.target, quote.id);
+    assert.match(reply.author, /alice:/);
+    const recalled = restored.find(r => r.id === removed);
+    assert(recalled.recalled);
+    assert.equal(recalled.quote, undefined);
+    assert.equal(recalled.text, '此消息已撤回');
+    console.log('PASS isolated history + fresh DOM after second restart');
+  } catch (error) {
+    if (!interrupted) throw error;
+    console.error('Interrupted:', interrupted);
+  } finally {
+    link?.close();
+    for (const signal of ['SIGTERM', 'SIGKILL']) {
+      shutdown(signal);
+      const deadline = performance.now() + 3000;
+      while (children.size && performance.now() < deadline) await delay(50);
+      if (!children.size) break;
+    }
+    const timedOut = [...children];
+    for (const child of timedOut) {
+      child.unref();
+      child.channel?.unref();
+      for (const stream of child.stdio) stream?.destroy();
+    }
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    process.off('SIGTERM', interrupt);
+    process.off('SIGINT', interrupt);
+    assert.equal(timedOut.length, 0, 'cleanup timeout awaiting child close');
+    console.log('PASS cleanup');
+  }
+}

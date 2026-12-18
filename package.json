@@ -1,0 +1,14 @@
+{
+  "name": "lan-p2p-chat",
+  "version": "1.0.0",
+  "description": "局域网 P2P 分布式聊天室（无中心服务器）",
+  "type": "module",
+  "scripts": {
+    "start": "node src/node.js",
+    "test": "node --test \"src/**/*.test.js\""
+  },
+  "dependencies": {
+    "undici": "^6.28.0",
+    "ws": "^8.18.0"
+  }
+}
