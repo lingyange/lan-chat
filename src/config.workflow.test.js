@@ -16,7 +16,7 @@ function sandbox(t) {
   }
   const write = (file, text) => writeFileSync(join(cwd, file), text);
   const read = file => readFileSync(join(cwd, file), 'utf8');
-  const run = (cmd, ...args) => execFileSync(cmd, args, {cwd, input:'\n', encoding:'utf8', timeout:10000,
+  const run = (cmd, ...args) => execFileSync(cmd, args, {cwd, input:cmd === 'bash' || cmd === '/bin/bash' ? '\n' : undefined, encoding:'utf8', timeout:10000,
     env:{PATH:`${dirname(process.execPath)}:/usr/bin:/bin`, HOME:cwd, TMPDIR:cwd}});
   write('package.json', '{"type":"module"}');
   write('config/nodes.json', '{"secret":"local-only"}');

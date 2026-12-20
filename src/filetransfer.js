@@ -21,6 +21,7 @@ export function trackTransfer({ fileId, totalChunks }) {
     add(idx) {
       if (Number.isInteger(idx) && idx >= 0 && idx < totalChunks) have.add(idx);
     },
+    remove(idx) { have.delete(idx); },
     received() { return have.size; },
     missing() {
       const miss = [];

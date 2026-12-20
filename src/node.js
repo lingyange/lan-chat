@@ -1,12 +1,12 @@
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import { execFileSync } from "node:child_process";
-import { createReadStream, writeFileSync, readFileSync, mkdirSync, existsSync } from "node:fs";
+import { createReadStream, writeFileSync, readFileSync, mkdirSync } from "node:fs";
 import { extname, resolve, join, sep } from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
 import { fileURLToPath } from "node:url";
 import { createRelay } from "./relay.js";
-import { createHistory } from "./history.js";
+import { createHistory, pendingRecall } from "./history.js";
+import { createHistorySync, recallProof } from './history.sync.js';
 import { createChannelLock } from "./channelLock.js";
 import { ensureShareVersion } from "./share.js";
 import { createFileStore, receivedSet, normalizeReceived } from "./file.store.js";
@@ -19,8 +19,11 @@ import { createServer as createNetServer } from "node:net";
 import { makeId, isValidChat, isValidBroadcast, isValidCountBroadcast, isValidRenameBroadcast, isValidPresenceBroadcast, isValidFileMetaBroadcast, isValidFilePartBroadcast, isValidFileRequestBroadcast, isValidFileCancelBroadcast, isValidReadBroadcast, isValidIdentBroadcast, isFreshIdent, normalizeChannel, DEFAULT_CHANNEL, RECALL_MAX_AGE_MS, isValidChannelAnnounceBroadcast, isValidChannelInterestBroadcast, isValidChannelDeleteProposeBroadcast, isValidChannelDeleteAgreeBroadcast, isValidChannelDeleteDoneBroadcast, isValidHistorySyncRequestBroadcast, isValidHistorySyncReplyBroadcast, isValidRecallBroadcast, isValidVersionUpdateBroadcast, isValidChannel, TTL_DEFAULT, isValidFeedSubscribeBroadcast, isValidFeedUnsubscribeBroadcast, isValidFeedNewsBroadcast, isValidFeedQuoteBroadcast, isSafeFileId, isValidChatAtAiBroadcast, isValidAiReplyBroadcast, MAX_TEXT } from "./message.js";
 import { createDiscovery } from "./discovery.js";
 import { ProxyAgent } from "undici";
-import { createFileDispatcher } from "./file.dispatcher.js";
-import { createIdentity } from "./identity.js";
+import { createFileDispatcher, validPartPayload } from "./file.dispatcher.js";
+import { createIdentity, verifyRaw } from "./identity.js";
+import { createIdentityBindings } from "./identity.bind.js";
+import { resolveServerTls, peerTlsEnabled, tlsPeerOptions } from "./tls.js";
+import { createAccess } from "./access.js";
 
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
 const COUNT_INTERVAL_MS = 2000;
@@ -33,7 +36,6 @@ const MAX_FILE_CHUNKS = Math.ceil(MAX_FILE_SIZE / 65536) + 1;
 const MAX_PENDING_PULLS = 64;
 const MAX_PART_PAYLOAD = 96 * 1024; // base64 分片 payload 上限（PART_SIZE=65536 的 base64 ≈ 87.4KB）
 const DELETION_TIMEOUT_MS = 15000;
-const SYNC_MAX = 500;
 const SYNC_MAX_CHUNKS = 500;
 // C5：本节点可见频道数上限，防止恶意 peer 用 channel-announce/interest 刷爆 knownChannels 并推给所有浏览器
 const MAX_KNOWN_CHANNELS = 64;
@@ -46,18 +48,6 @@ const MAX_BACKOFF_MS = 12000;
 
 function sha256(buf) {
   return createHash("sha256").update(buf).digest("hex");
-}
-
-// C2：history-sync-reply 逐条注入前的形状校验。历史项须有 id、合法频道（或无则归一为 general）、有效时间戳；
-// 文本/广播型还要求有合法 text，文件型要求 fileId —— 拒绝畸形/越界消息污染本地持久化历史。
-function isValidHistoryItem(mm) {
-  if (!mm || typeof mm !== "object") return false;
-  if (typeof mm.id !== "string" || mm.id.length === 0) return false;
-  if (typeof mm.channel !== "string" || !isValidChannel(mm.channel)) return false;
-  if (!Number.isInteger(mm.ts)) return false;
-  if (typeof mm.text === "string") return mm.text.length > 0 && mm.text.length <= MAX_TEXT;
-  if (typeof mm.fileId === "string" && mm.fileId.length > 0) return true;
-  return false;
 }
 
 // 判断当前时间是否在 A 股交易日交易时段（Asia/Shanghai，UTC+8，与机器时区无关）
@@ -266,51 +256,10 @@ async function callOpenAIComplete(cfg, apiKey, messages) {
   return content;
 }
 
-function resolveTlsOptions(cfg, dataDir) {
-  // 启用条件：cfg.tls 或环境变量 TLS_*。返回 https.createServer 需要的 {key,cert}，或 null（默认明文 ws/http）。
-  const tlsCfg = cfg && cfg.tls;
-  const envCert = process.env.TLS_CERT;
-  const envKey = process.env.TLS_KEY;
-  const envCertFile = process.env.TLS_CERT_FILE;
-  const envKeyFile = process.env.TLS_KEY_FILE;
-
-  const readPem = (p) => (p && existsSync(p) ? readFileSync(p, "utf8") : "");
-  let opt = null;
-  if (typeof tlsCfg === "object" && tlsCfg) {
-    opt = tlsCfg;
-  } else if (tlsCfg === true) {
-    opt = { auto: true };
-  } else if (envCert || envKey || envCertFile || envKeyFile) {
-    opt = {};
-  }
-  if (!opt) return null;
-
-  let key = opt.key || (opt.keyFile && readPem(opt.keyFile)) || envKey || (envKeyFile && readPem(envKeyFile)) || "";
-  let certMG = opt.cert || (opt.certFile && readPem(opt.certFile)) || envCert || (envCertFile && readPem(envCertFile)) || "";
-  key = key.trim(); certMG = certMG.trim();
-
-  if (key && certMG) return { key, cert: certMG };
-  if (opt.auto || opt.autoGen || envKeyFile || envCertFile || envKey || envCert) {
-    // 自动生成自签名证书并持久化到 dataDir（便于跨重启复用，客户端可固定指纹）
-    try {
-      mkdirSync(dataDir, { recursive: true });
-      const keyFile = join(dataDir, "tls-key.pem");
-      const certFileP = join(dataDir, "tls-cert.pem");
-      if (existsSync(keyFile) && existsSync(certFileP)) return { key: readFileSync(keyFile, "utf8"), cert: readFileSync(certFileP, "utf8") };
-      const pem = execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "-", "-out", "-", "-days", "3650", "-subj", "/CN=lan-p2p-chat"], { maxBuffer: 8 * 1024 * 1024 }).toString("utf8");
-      const keyStart = pem.indexOf("-----BEGIN");
-      const certStart = pem.indexOf("-----BEGIN", keyStart + 8);
-      const keyPart = pem.slice(keyStart, certStart).trim() + "\n";
-      const certPart = pem.slice(certStart).trim() + "\n";
-      writeFileSync(keyFile, keyPart); writeFileSync(certFileP, certPart);
-      return { key: keyPart, cert: certPart };
-    } catch (e) {
-      console.warn("[tls] 自签名证书生成失败（需 openssl）：", String(e));
-      return null;
-    }
-  }
-  console.warn("[tls] 未提供 TLS 密钥/证书（cfg.tls、TLS_KEY/CERT 文件），已回退明文 http/ws");
-  return null;
+function isValidIdentityPub(pub) {
+  if (typeof pub !== "string" || !pub) return false;
+  const buf = Buffer.from(pub, "base64");
+  return buf.length === 32 && buf.toString("base64") === pub;
 }
 
 // Quote metadata is not part of the browser's signed chat body.
@@ -331,6 +280,16 @@ function browserQuote(q) {
 }
 
 export async function startNode({ cfg, dataDir = "data", publicDir = "public", shareDir = "share", listenHost, discoveryEnabled = true }) {
+  let tlsOpts, peerOptions;
+  const forcePeerTls = peerTlsEnabled(null, process.env);
+  try {
+    tlsOpts = resolveServerTls(cfg, process.env, dataDir);
+    // Freeze trust before bootstrap, including for peers discovered later.
+    peerOptions = tlsOpts ? { rejectUnauthorized: true, ca: tlsOpts.ca } : tlsPeerOptions(cfg.tls, process.env);
+  } catch (e) {
+    console.error("[tls] 启动失败：", String(e && e.message || e));
+    throw e;
+  }
   if (cfg._bootstrap) {
     await runBootstrap(cfg, cfg.__path || "config/nodes.json");
   }
@@ -423,8 +382,11 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
 
   const history = createHistory({ dataDir, nodeId: self.id, encryption });
   const fileStore = createFileStore({ dataDir, ttlMs: FILE_TTL_MS, enc: fileEnc });
-  const favorites = createFavorites({ dataDir, nodeId: self.id });
+  const favorites = createFavorites({ dataDir, nodeId: self.id, passphrase });
   const identity = createIdentity({ dataDir, nodeId: self.id });
+  const bindings = createIdentityBindings({ dataDir, nodeId: self.id, verify: verifyRaw });
+  const access = createAccess(cfg);
+  const mockSources = !!(cfg && cfg.feed && cfg.feed.mockSources);
   const identTable = new Map(); // nodeId -> { fp, nick, known }
 
   for (const p of peers) if (p && typeof p.id === "string" && p.id === self.id) {
@@ -432,12 +394,12 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
   }
   const neighbors = peers.filter((p) => p.id !== self.id);
   const peerSockets = new Map();
+  const configuredPeers = new Set(neighbors.map(p => p.id));
   const browserSockets = new Map();
   const countTable = new Map();
   const presenceTable = new Map();
   const nickMap = new Map();
-  const sourceParts = new Map(); // fileId -> Buffer[]（本节点发起的源分片缓存，供对端 file-request 补发）
-  const sourceChunks = new Map(); // fileId -> chunks 数（源分片完整性判断）
+  const sourceChunks = new Map(); // fileId -> { chunks, channel, owner }，远端传输无本地上传者
   const readTable = new Map(); // msgId -> Set<readerClientId>
   const sentLocalMsg = new Set(); // 本地浏览器发过的消息 id
   const localChannels = new Set([DEFAULT_CHANNEL]);
@@ -470,20 +432,27 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
       const prev = pendingDeletes.get(reqId);
       if (prev) { clearTimeout(prev.timer); pendingDeletes.delete(reqId); }
     }
+    try { history.removeByChannel(channel); }
+    catch (err) {
+      console.warn('[history] channel deletion failed:', err.code || err.name);
+      for (const ws of browserSockets.values()) sendBrowser(ws, { type: 'channel-delete-cancelled', reqId, channel });
+      return false;
+    }
     localChannels.delete(channel);
+    for (const st of peerSockets.values()) st.sync?.cancel(channel);
     knownChannels.delete(channel);
-    history.removeByChannel(channel);
     const deleted = { type: "channel-deleted", channel };
     for (const ws of browserSockets.values()) {
       if (ws._channel === channel) ws._channel = DEFAULT_CHANNEL;
       sendBrowser(ws, deleted);
     }
     for (const ws of browserSockets.values()) sendBrowser(ws, { type: "channels", list: [...knownChannels] });
+    return true;
   }
 
   function commitDelete(reqId, channel) {
     const prev = pendingDeletes.get(reqId);
-    deleteChannelLocally(reqId, channel);
+    if (!deleteChannelLocally(reqId, channel)) return;
     if (prev) relay.incoming({ type: "broadcast", kind: "channel-delete-done", id: makeId(self.id), src: self.id, channel, reqId, ts: Date.now(), ttl: TTL_DEFAULT, path: [] });
   }
 
@@ -513,9 +482,62 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     if (knownChannels.has(m.channel) && m.channel !== DEFAULT_CHANNEL) deleteChannelLocally(m.reqId, m.channel);
   }
 
+  // 队列属于连接而不是 peer id。补发只排下标，轮到队首才读正文、编码分片。
+  const outbound = new WeakMap();
+  function sendBounded(ws, item) {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    let q = outbound.get(ws);
+    if (!q) {
+      q = { items: [], bytes: 0, timer: null, stalled: 0,
+        onWrite(err) { if (err && ws.readyState === WebSocket.OPEN) ws.terminate(); } };
+      outbound.set(ws, q);
+      ws.once('close', () => {
+        clearTimeout(q.timer);
+        q.items.length = 0;
+        outbound.delete(ws);
+      });
+    }
+    const size = typeof item === 'string' ? Buffer.byteLength(item) : 0;
+    // 空闲连接仍可直发单条大历史帧，不允许它在积压队列中等待。
+    if (q.items.length >= 256 || (q.bytes + size > 4 * 1024 * 1024 && (q.items.length || ws.bufferedAmount))) {
+      ws.terminate();
+      return;
+    }
+    q.items.push({ item, size });
+    q.bytes += size;
+    if (q.timer) return;
+    function drain() {
+      q.timer = null;
+      try {
+        for (let n = 0; q.items.length && ws.readyState === WebSocket.OPEN; n++) {
+          const blocked = ws.bufferedAmount >= 1024 * 1024;
+          if (blocked || n >= 8) {
+            if (blocked) {
+              q.stalled ||= Date.now();
+              if (Date.now() - q.stalled >= 15000) return ws.terminate();
+            }
+            q.timer = setTimeout(drain, blocked ? 20 : 0);
+            return;
+          }
+          q.stalled = 0;
+          const head = q.items[0];
+          if (typeof head.item === 'string') {
+            ws.send(head.item, q.onWrite);
+          } else {
+            const part = head.item.frames.next();
+            if (!part.done) { ws.send(part.value, q.onWrite); continue; }
+          }
+          q.items.shift();
+          q.bytes -= head.size;
+        }
+      } catch { ws.terminate(); }
+    }
+    drain();
+  }
+
   // 浏览器端无密钥：发给浏览器的帧一律明文（只有 node↔node 链路加密）
   function sendBrowser(ws, frame) {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
+    if (ws.readyState === WebSocket.OPEN) sendBounded(ws, JSON.stringify(frame));
   }
   function decode(raw) {
     let top;
@@ -558,24 +580,73 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     for (const ws of browserSockets.values()) if (ws._channel && !chans.has(ws._channel)) chans.add(ws._channel);
     relay.incoming({ type: "broadcast", kind: "channel-interest", src: self.id, channels: [...chans], id: makeId(self.id), ts: Date.now(), ttl: TTL_DEFAULT, path: [] });
   }
+  function peerWire(id, frame) {
+    // AAD 绑定目的节点，转发与直发共用相同的链路封装。
+    const text = JSON.stringify(frame);
+    return key ? JSON.stringify({ enc: encrypt(text, key, WIRE_AAD + ":" + id) }) : text;
+  }
   function sendDirectPeer(g, frame) {
     const st = peerSockets.get(g.id);
     if (st && st.sock && st.sock.readyState === WebSocket.OPEN) {
-      // S5：链路加密把 AAD 绑定到「目的节点 id」：发端按对端 id 加密，收端按自身 id 解密，
-      // 与协议版本一同构成双方在解密前即可确定的上下文，防止把 A→B 的密文搬到 B→A 或其他链路上重放/误解。
-      const out = key ? JSON.stringify({ enc: encrypt(JSON.stringify(frame), key, WIRE_AAD + ":" + g.id) }) : JSON.stringify(frame);
-      st.sock.send(out);
+      const next = { ...frame, path: Array.isArray(frame.path) ? frame.path : [] };
+      if (!next.path.includes(self.id)) next.path.push(self.id);
+      sendBounded(st.sock, peerWire(g.id, next));
     }
   }
-  const syncedOnce = new Set();
   function syncHistoryFromNeighbor(channel) {
-    if (syncedOnce.has(channel)) return;
-    const g = getNeighbors()[0];
-    if (!g) return;
-    if (channel === DEFAULT_CHANNEL) return;
-    syncedOnce.add(channel);
-    const ids = history.list(channel).map((mm) => mm.id);
-    sendDirectPeer(g, { type: "broadcast", kind: "history-sync-request", id: makeId(self.id), src: self.id, channel, ids: ids.slice(-SYNC_MAX), ts: Date.now(), ttl: TTL_DEFAULT, path: [] });
+    for (const st of peerSockets.values()) st.sync?.start(channel, true);
+  }
+  function recentHistory(ws, requestId, before) {
+    const channel = ws._channel, messages = [];
+    const end = before === undefined ? undefined : history.indexById(channel, before);
+    const reset = end === -1;
+    let size = 1024, hasMore = false;
+    for (const row of history.backwards(channel, reset ? undefined : end)) {
+      if (pendingRecall(row) || typeof row.id !== 'string' || !row.id || (row.channel !== undefined && row.channel !== channel)) continue;
+      const value = row.recalled ? { id: row.id, channel, recalled: true, clientId: row.clientId || row.rec?.clientId, ts: row.ts ?? row.rec?.ts } : row;
+      const bytes = Buffer.byteLength(JSON.stringify(value)) + 1;
+      if (bytes + 1024 > 128 * 1024) continue;
+      if (messages.length === 50 || size + bytes > 128 * 1024) { hasMore = true; break; }
+      size += bytes;
+      messages.push(value);
+    }
+    sendBrowser(ws, { type: 'history', channel, requestId: Number.isSafeInteger(requestId) ? requestId : undefined,
+      messages: messages.reverse(), hasMore, reset: reset || undefined });
+  }
+  function notifySync(channel, changed, recheck) {
+    changed = changed.filter(r => !pendingRecall(r));
+    if (!changed.length) return;
+    for (const ws of browserSockets.values()) if (ws._channel === channel) {
+      for (const r of changed) if (r.recalled) sendBrowser(ws, { type: 'recall', channel, msgId: r.id, clientId: r.rec.clientId, ts: r.rec.ts });
+      sendBrowser(ws, { type: 'history-changed', channel, recheck });
+    }
+  }
+  function beginSync(id, st, incoming) {
+    st.sync?.close();
+    st.incoming = incoming;
+    // Interest sent before the reverse challenge completed was not trusted.
+    if (incoming) broadcastInterest();
+    st.sync = createHistorySync({ history, verify: identity.verify, notify: notifySync, selfId: self.id, legacy: !st.modern,
+      send: frame => sendDirectPeer({ id }, st.modern ? { type: 'history-v2', src: self.id, ...frame } : frame) });
+    const channels = new Set(localChannels);
+    for (const ws of browserSockets.values()) channels.add(ws._channel);
+    for (const channel of channels) st.sync.start(channel, channel !== DEFAULT_CHANNEL);
+  }
+  // Peers dial separately. Echo a challenge on the reverse connection before
+  // accepting any pages or serving history on behalf of a claimed peer ID.
+  function syncFrame(ws, m) {
+    const st = peerSockets.get(m.src);
+    if (ws._key || st?.stopped) return;
+    // With discovery the inbound hello can precede our own dial.
+    if (m.type === 'history-v2' && m.op === 'hello' && !ws._syncHello && typeof m.src === 'string' &&
+        typeof m.challenge === 'string' && m.challenge.length === 32) {
+      ws._syncHello = { src: m.src, challenge: m.challenge };
+      if (st?.modern) sendDirectPeer({ id: m.src }, { type: 'history-v2', src: self.id, op: 'ready', challenge: m.challenge });
+      return;
+    }
+    if (!st?.modern || ws._syncHello?.src !== m.src || st.sock.readyState !== WebSocket.OPEN) return;
+    if (m.op === 'ready' && m.challenge === st.challenge && st.incoming !== ws) beginSync(m.src, st, ws);
+    else if (st.incoming === ws) st.sync.receive(m);
   }
   function pushUsers() {
     const now = Date.now();
@@ -591,83 +662,180 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
   }
 
   function cleanupFiles() {
-    const removed = fileStore.cleanup(Date.now());
-    if (removed.length) history.removeByFileIds(new Set(removed));
+    fileStore.cleanup(Date.now(), dispatcher.contains, id => sourceChunks.delete(id), pending => {
+      try {
+        history.removeByFileIds(new Set(pending.keys()), pending);
+        return true;
+      } catch (err) {
+        console.warn("[history] file cleanup failed:", err.code || err.name);
+        return false;
+      }
+    });
+  }
+
+  function fileSaveError(fileId) {
+    for (const ws of browserSockets.values()) sendBrowser(ws, { type: "file_error", fileId, message: "文件保存失败" });
+  }
+
+  function publishFile({ historyId: id, fileId, name, mime, size, clientId, nick, channel, storedAt }, recovering = false) {
+    const file = { fileId, name, mime, size, clientId, nick, channel };
+    const existing = history.list().find(row => row.fileId === fileId);
+    try {
+      if (existing) {
+        if (!recovering || existing.id !== id || normalizeChannel(existing) !== channel) return fileSaveError(fileId);
+      } else if (!history.append({ id, ...file, storedAt }, { publication: true })) return fileSaveError(fileId);
+    } catch { return fileSaveError(fileId); }
+    try { fileStore.finishHistory(fileId); }
+    catch (err) { console.warn('[history] file marker cleanup failed:', err.code || err.name); }
+    if (existing) return;
+    for (const ws of browserSockets.values()) sendBrowser(ws, { type: 'file', id, ...file, url: '/file/' + fileId });
+  }
+
+  // 只恢复本节点标记的未发布记录，不根据新 meta 重建旧历史。
+  function retryPublication(saved, m) {
+    if (saved.gcPending || saved.pendingHistory !== self.id || !isValidChannel(saved.channel) ||
+        saved.fileEpoch !== history.fileEpoch(saved.channel) ||
+        typeof saved.historyId !== 'string' || !saved.historyId.startsWith('file:')) return;
+    if (m && (saved.channel !== (m.channel || DEFAULT_CHANNEL) || saved.clientId !== m.clientId ||
+        saved.name !== m.name || saved.nick !== m.srcNick || saved.mime !== m.mime ||
+        saved.size !== m.size || saved.partSizes?.length !== m.chunks)) return;
+    publishFile(saved, true);
   }
 
   const dispatcher = createFileDispatcher({
-    readyCb: (meta, buffer) => {
-      fileStore.save(meta.fileId, buffer, { name: meta.name, mime: meta.mime, size: meta.size, clientId: meta.clientId, nick: meta.srcNick, channel: meta.channel || DEFAULT_CHANNEL });
-      if (fileStore.removeIndex) fileStore.removeIndex(meta.fileId);
-      history.append({ id: "file:" + meta.id, fileId: meta.fileId, name: meta.name, mime: meta.mime, size: meta.size, clientId: meta.clientId, nick: meta.srcNick, channel: meta.channel || DEFAULT_CHANNEL, storedAt: Date.now() });
-      for (const ws of browserSockets.values()) sendBrowser(ws, { type: "file", fileId: meta.fileId, name: meta.name, mime: meta.mime, size: meta.size, clientId: meta.clientId, nick: meta.srcNick, channel: meta.channel || DEFAULT_CHANNEL, url: "/file/" + meta.fileId });
+    readyCb: (meta, buffer, partSizes) => {
+      sourceChunks.delete(meta.fileId);
+      pendingPulls.delete(meta.fileId);
+      const file = { fileId: meta.fileId, name: meta.name, mime: meta.mime, size: meta.size, clientId: meta.clientId, nick: meta.srcNick, channel: meta.channel || DEFAULT_CHANNEL,
+        historyId: 'file:' + meta.id, pendingHistory: self.id, fileEpoch: history.fileEpoch(meta.channel || DEFAULT_CHANNEL), storedAt: Date.now() };
+      if (!isValidChannel(file.channel) || buffer.length !== meta.size || !fileStore.save(meta.fileId, buffer, { ...file, partSizes })) return fileSaveError(meta.fileId);
+      fileStore.removeIndex(meta.fileId);
+      publishFile(file);
     },
     missingCb: (evt) => {
-      relay.incoming({ type: "broadcast", kind: "file-request", id: makeId(self.id), fileId: evt.fileId, missing: evt.missing, ts: Date.now(), ttl: TTL_DEFAULT, path: [] });
+      const pull = pendingPulls.get(evt.fileId);
+      if (pull) pull.nextAt = Date.now() + BASE_BACKOFF_MS;
+      relay.incoming({ type: "broadcast", kind: "file-request", id: makeId(self.id), src: self.id, fileId: evt.fileId, missing: evt.missing, ts: Date.now(), ttl: TTL_DEFAULT, path: [] });
     },
     failCb: (evt) => {
+      sourceChunks.delete(evt.fileId);
+      pendingPulls.delete(evt.fileId);
       for (const ws of browserSockets.values()) sendBrowser(ws, { type: "file_error", fileId: evt.fileId, message: "文件分片缺失过多，传输失败" });
     },
   });
 
-  // 源节点收到对端/浏览器的 file-request 时，用本地 sourceParts 缓存补发缺失分片
+  // 仅在途分片可从调度器补发；已完成文件必须以可读的落盘正文及原边界为准。
   function resendMissing(m) {
-    const parts = sourceParts.get(m.fileId);
-    if (!parts) return;
-    for (const idx of m.missing) {
-      if (!(Number.isInteger(idx) && idx >= 0)) continue;
-      const buf = parts[idx];
-      if (buf) sendDirectPeer({ id: m.src }, { type: "broadcast", kind: "file-part", id: "file:" + m.fileId + ":" + idx, src: self.id, fileId: m.fileId, idx, payload: buf.toString("base64"), hash: sha256(buf), ts: Date.now(), ttl: TTL_DEFAULT, path: [] });
+    const sock = peerSockets.get(m.src)?.sock;
+    if (!isValidFileRequestBroadcast(m) || sock?.readyState !== WebSocket.OPEN) return;
+    // Set 迭代期间添加的新下标也会被遍历，任务出队后允许真正的重试。
+    const queued = outbound.get(sock)?.items.find(entry => entry.item.fileId === m.fileId);
+    const missing = queued ? queued.item.missing : new Set();
+    for (const i of m.missing) if (i < MAX_FILE_CHUNKS) missing.add(i);
+    if (!queued && missing.size) sendBounded(sock, { fileId: m.fileId, missing, frames: missingFrames(m.src, m.fileId, missing) });
+  }
+  function savedParts(fileId) {
+    const saved = fileStore.read(fileId);
+    const sizes = saved?.meta.partSizes;
+    if (!Array.isArray(sizes) || !sizes.length || sizes.length > MAX_FILE_CHUNKS ||
+        saved.buffer.length > MAX_FILE_SIZE || !saved.meta.hash) return;
+    let offset = 0;
+    const parts = [];
+    for (const size of sizes) {
+      if (!Number.isInteger(size) || size <= 0 || size > MAX_PART_PAYLOAD * 3 / 4) return;
+      parts.push(saved.buffer.subarray(offset, offset + size));
+      offset += size;
+    }
+    if (offset === saved.buffer.length) return parts;
+  }
+  function* missingFrames(peerId, fileId, missing) {
+    let parts;
+    for (const idx of missing) {
+      // 暂停期间可能已完成落盘并释放调度器中的分片。
+      if (!parts && !dispatcher.contains(fileId)) {
+        parts = savedParts(fileId);
+        if (!parts) return;
+      }
+      const buf = parts ? parts[idx] : dispatcher.getPart(fileId, idx);
+      if (!buf) { missing.delete(idx); continue; }
+      yield peerWire(peerId, { type: "broadcast", kind: "file-part", id: makeId(self.id), src: self.id, fileId, idx, payload: buf.toString("base64"), hash: sha256(buf), ts: Date.now(), ttl: TTL_DEFAULT, path: [self.id] });
     }
   }
 
   function absorbPart(fileId, idx, payload, frameHash) {
-    if (typeof fileId !== "string" || !fileId || !Number.isInteger(idx) || idx < 0 || typeof payload !== "string" || !payload) return;
+    if (typeof fileId !== "string" || !fileId || !Number.isInteger(idx) || idx < 0 || !validPartPayload(payload)) return;
     // idx 上界：若已知分片总数，拒绝越界分片，防止稀疏数组注入与任意数量的 .part-<idx> 落盘（磁盘写满）
-    const knownChunks = sourceChunks.get(fileId);
-    if (Number.isInteger(knownChunks) && knownChunks > 0 && idx >= knownChunks) return;
-    if (payload.length > MAX_PART_PAYLOAD) return; // 分片 payload 超限，拒绝（防单帧大 Buffer 撑爆内存）
+    const knownChunks = sourceChunks.get(fileId)?.chunks;
+    if (idx >= (knownChunks ?? MAX_FILE_CHUNKS)) return;
     const buf = Buffer.from(payload, "base64");
-    if (!buf.length) return;
     const hash = sha256(buf);
     if (typeof frameHash === "string" && frameHash !== hash) return; // 传输损坏：丢弃，交由拉取侧重取
-    if (dispatcher && typeof dispatcher.part === "function") dispatcher.part("", fileId, idx, payload);
-    if (!sourceParts.has(fileId)) sourceParts.set(fileId, []);
-    sourceParts.get(fileId)[idx] = buf;
-    persistSourceFile(fileId);
-    fileStore.savePart(fileId, idx, buf, hash);
-    const idx0 = fileStore.readIndex(fileId) || { received: [], chunks: sourceChunks.get(fileId) || null };
-    idx0.received = idx0.received || [];
-    idx0.received = idx0.received.filter((e) => (typeof e === "number" && e === idx ? false : (e && e.idx === idx ? false : true)));
-    idx0.received.push({ idx, hash });
-    if (Number.isInteger(sourceChunks.get(fileId)) && !idx0.chunks) idx0.chunks = sourceChunks.get(fileId);
-    fileStore.saveIndex(fileId, idx0);
+    if (!sourceChunks.has(fileId) && fileStore.has(fileId)) return;
+    const index = fileStore.readIndex(fileId);
+    if (Number.isInteger(index?.chunks) && idx >= index.chunks) return;
+    const prior = normalizeReceived(index).find(e => e.idx === idx);
+    const expected = prior?.hash || index?.missingHashes?.[idx];
+    if (expected && expected !== hash) return;
+    if (!fileStore.savePart(fileId, idx, buf, prior ? prior.hash : hash, !!expected)) return fileSaveError(fileId);
+    if (!prior) {
+      if (index ? !Array.isArray(index.received) : fileStore.hasIndex(fileId)) return fileSaveError(fileId);
+      const next = index || { received: [] };
+      if (next.missingHashes && typeof next.missingHashes === "object") delete next.missingHashes[idx];
+      next.received.push({ idx, hash });
+      next.chunks = knownChunks || next.chunks || null;
+      if (!fileStore.saveIndex(fileId, next)) return fileSaveError(fileId);
+    }
+    dispatcher.part("", fileId, idx, payload);
   }
 
   function teleMissing(m) {
     if (!m || typeof m.fileId !== "string" || !m.fileId) return;
-    if (fileStore.has(m.fileId)) return;
-    const chunks = Number.isInteger(m.chunks) ? m.chunks : (sourceChunks.get(m.fileId) || 0);
+    const chunks = m.chunks;
     if (chunks <= 0 || chunks > MAX_FILE_CHUNKS) return; // 拦截恶意超大 chunks，避免构建巨型 missing 数组引发 CPU/网络放大
-    restoreParts(m.fileId, chunks);
+    if (!sourceChunks.get(m.fileId)?.chunks) sourceChunks.set(m.fileId, { chunks, channel: m.channel || DEFAULT_CHANNEL });
+    if (!restoreParts(m.fileId, chunks)) {
+      // 密钥或磁盘异常时冻结后续分片，直到下一次 meta 能重新验证原索引。
+      sourceChunks.set(m.fileId, { chunks: 0 });
+      pendingPulls.delete(m.fileId);
+      dispatcher.cancel(m.fileId);
+      return fileSaveError(m.fileId);
+    }
+    if (!sourceChunks.has(m.fileId)) return;
     if (!getNeighbors().length) return;
     if (pendingPulls.size >= MAX_PENDING_PULLS) return; // 限制并发拉取记录数量，防 pendingPulls 无界增长
-    if (!pendingPulls.has(m.fileId)) pendingPulls.set(m.fileId, { chunks, attempts: 0, outstanding: new Set(), backoffMs: BASE_BACKOFF_MS, nextAt: 0, prevStill: chunks });
+    if (pendingPulls.has(m.fileId)) return;
+    pendingPulls.set(m.fileId, { chunks, attempts: 0, backoffMs: BASE_BACKOFF_MS, nextAt: 0, prevStill: chunks });
     pullRequest(m.fileId);
   }
 
   function restoreParts(fileId, chunks) {
     const idx = fileStore.readIndex(fileId);
-    if (!idx || !Array.isArray(idx.received) || idx.received.length === 0) return;
-    if (!sourceParts.has(fileId)) sourceParts.set(fileId, []);
-    if (Number.isInteger(chunks) && chunks > 0) sourceChunks.set(fileId, chunks);
-    for (const e of normalizeReceived(idx)) {
-      const buf = fileStore.readPart(fileId, e.idx, e.hash);
-      if (!buf || !buf.length || sourceParts.get(fileId)[e.idx]) continue;
-      if (e.hash && sha256(buf) !== e.hash) continue; // 内容损坏：跳过，标记缺失由拉取侧重取
-      sourceParts.get(fileId)[e.idx] = buf;
-      if (dispatcher && typeof dispatcher.part === "function") dispatcher.part("", fileId, e.idx, buf.toString("base64"));
+    if (idx?.chunks != null && idx.chunks !== chunks) return false;
+    // meta 之前到达的分片尚无总数，但已收和待补下标都限定了总数下界。
+    const entries = normalizeReceived(idx);
+    if (entries.some(e => e.idx >= chunks) || Object.keys(idx?.missingHashes ?? {}).some(i => Number(i) >= chunks)) return false;
+    if (!idx || !Array.isArray(idx.received) || idx.received.length === 0) return true;
+    const valid = new Map();
+    const missingHashes = { ...idx.missingHashes };
+    for (const e of entries) {
+      let buf;
+      try { buf = fileStore.loadPart(fileId, e.idx, e.hash); }
+      catch { return false; }
+      if (!buf?.length || buf.length > MAX_PART_PAYLOAD * 3 / 4 || (e.hash && sha256(buf) !== e.hash)) {
+        if (e.hash) missingHashes[e.idx] = e.hash;
+        dispatcher.discard(fileId, e.idx);
+        continue;
+      }
+      if (e.hash && !fileStore.getOrPutBlock(e.hash, buf)) return false;
+      valid.set(e.idx, buf);
     }
+    // 先发布校验后的索引，避免末片触发完成清理后又重建索引。
+    if (valid.size !== idx.received.length) {
+      const received = idx.received.filter(e => valid.has(typeof e === "number" ? e : e?.idx));
+      if (!fileStore.saveIndex(fileId, { ...idx, received, missingHashes })) return false;
+    }
+    for (const [i, buf] of valid) dispatcher.part("", fileId, i, buf.toString("base64"));
+    return true;
   }
 
   const pendingPulls = new Map();
@@ -702,7 +870,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     for (let i = 0; i < st.chunks; i++) if (!received.has(i)) missing.push(i);
     if (!missing.length) { pendingPulls.delete(fileId); return; }
     requestSplitToPeers(fileId, missing);
-    st.outstanding = new Set(missing);
+    st.prevStill = missing.length;
     st.nextAt = Date.now() + st.backoffMs;
   }
   function sweepPulls() {
@@ -717,7 +885,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
       if (!stillMissing.length) { pendingPulls.delete(fileId); continue; }
       // 进度自适应：本轮确有进展（新缺失 < 上轮）→ 放宽退避；否则按缺失比例放大退避
       const progressed = stillMissing.length < st.prevStill;
-      st.attempts += 1;
+      st.attempts = progressed ? 0 : st.attempts + 1;
       if (st.attempts > 5) {
         for (const ws of browserSockets.values()) sendBrowser(ws, { type: "file_error", fileId, message: "文件分片拉取超时，传输失败" });
         pendingPulls.delete(fileId);
@@ -728,30 +896,16 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
         st.backoffMs = Math.max(MIN_BACKOFF_MS, Math.floor(st.backoffMs * 0.5));
       } else {
         st.backoffMs = Math.min(MAX_BACKOFF_MS, Math.floor(st.backoffMs * 2 * (0.5 + ratio)));
+        requestSplitToPeers(fileId, stillMissing);
       }
-      requestSplitToPeers(fileId, stillMissing);
-      st.outstanding = new Set(stillMissing);
       st.prevStill = stillMissing.length;
       st.nextAt = now + st.backoffMs;
     }
   }
 
-  function persistSourceFile(fileId) {
-    const parts = sourceParts.get(fileId);
-    const chunks = sourceChunks.get(fileId);
-    if (!parts || !Number.isInteger(chunks) || chunks <= 0) return;
-    const segs = [];
-    for (let i = 0; i < chunks; i++) { const b = parts[i]; if (!(b && b.length)) { break; } segs.push(b); }
-    if (segs.length === chunks) {
-      fileStore.save(fileId, Buffer.concat(segs), { name: "file", mime: "application/octet-stream", size: segs.reduce((s, b) => s + b.length, 0) });
-      sourceChunks.delete(fileId);
-      if (fileStore.removeIndex) fileStore.removeIndex(fileId);
-    }
-  }
-
   function cancelLocalFile(fileId) {
-    sourceParts.delete(fileId);
     sourceChunks.delete(fileId);
+    pendingPulls.delete(fileId);
     if (typeof dispatcher === "object" && dispatcher && typeof dispatcher.cancel === "function") dispatcher.cancel(fileId);
   }
 
@@ -775,26 +929,30 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
   const aiThrottle = new Map();
   const aiConfig = resolveAiConfig(cfg);
 
+  function allowDenied(ws, action, extra = {}) {
+    sendBrowser(ws, { type: "denied", action, ok: false, ...extra });
+  }
+  // Only the configured dial or its challenge-confirmed reverse socket can speak for this ID.
+  function handleSensitivePeer(ws, m) {
+    const admin = isValidChannelDeleteProposeBroadcast(m) || isValidChannelDeleteAgreeBroadcast(m) || isValidChannelDeleteDoneBroadcast(m);
+    if (!admin && !isValidFeedNewsBroadcast(m) && !isValidFeedQuoteBroadcast(m) && !isValidAiReplyBroadcast(m) &&
+        !isValidFeedSubscribeBroadcast(m) && !isValidFeedUnsubscribeBroadcast(m) && !isValidChatAtAiBroadcast(m)) return false;
+    const st = peerSockets.get(m.src);
+    if (configuredPeers.has(m.src) && st && !st.stopped && st.sock.readyState === WebSocket.OPEN &&
+        (st.sock === ws || st.incoming === ws) && access.allow(admin ? 'peer-admin' : 'peer-gateway', m.src)) {
+      relay.incoming(m, m.src);
+    }
+    return true;
+  }
+
   const relay = createRelay({
     selfId: self.id,
     getNeighbors,
-    sendToNeighbor: (n, m) => {
-      const st = peerSockets.get(n.id);
-      if (st && st.sock && st.sock.readyState === WebSocket.OPEN) {
-        // V1：AAD 绑定目的节点 id，收端按 self.id 解密；防止密文在节点间转发/重放
-        const out = key ? JSON.stringify({ enc: encrypt(JSON.stringify(m), key, WIRE_AAD + ":" + n.id) }) : JSON.stringify(m);
-        st.sock.send(out);
-      }
-    },
+    sendToNeighbor: sendDirectPeer,
     forwardToBrowser: (m) => {
       const chat = { type: "chat", id: m.id, clientId: m.clientId, nick: m.nick, text: m.text, ts: m.ts, channel: normalizeChannel(m) };
       if (m.quote) chat.quote = m.quote;
       for (const ws of browserSockets.values()) sendBrowser(ws, chat);
-    },
-    onRecall: (m) => {
-      const fr = { type: "recall", msgId: m.msgId, channel: m.channel, clientId: m.clientId, ts: m.ts };
-      for (const ws of browserSockets.values()) sendBrowser(ws, fr);
-      history.recall(m.msgId, m.channel);
     },
     onVersionUpdate: (m) => {
       if (!(m.build > localVersion.build)) return;
@@ -810,7 +968,15 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
       for (const ws of browserSockets.values()) sendBrowser(ws, renamed);
     },
     onPresence: (m) => presenceTable.set(m.src, { nicks: new Set(m.nicks), ts: m.ts }),
-    onFileMeta: (m) => { if (m.size <= MAX_FILE_SIZE && m.chunks > 0 && m.chunks <= MAX_FILE_CHUNKS) dispatcher.meta(m); teleMissing(m); },
+    onFileMeta: (m) => {
+      const saved = fileStore.read(m.fileId);
+      if (saved) return retryPublication(saved.meta, m);
+      if (dispatcher.contains(m.fileId) && sourceChunks.get(m.fileId)?.chunks !== m.chunks) return;
+      if (m.size <= MAX_FILE_SIZE && m.chunks > 0 && m.chunks <= MAX_FILE_CHUNKS) {
+        dispatcher.meta(m);
+        if (dispatcher.contains(m.fileId)) teleMissing(m);
+      }
+    },
     onFilePart: (m) => absorbPart(m.fileId, m.idx, m.payload, m.hash),
     onFileRequest: (m) => resendMissing(m),
     onFileCancel: (m) => cancelLocalFile(m.fileId),
@@ -836,11 +1002,23 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     onChannelInterest: (m) => {
       for (const c of (m.channels || [])) if (c !== DEFAULT_CHANNEL) addKnownChannel(c);
     },
-    onChannelDeletePropose: (m) => handleDeletePropose(m),
-    onChannelDeleteAgree: (m) => handleDeleteAgree(m),
-    onChannelDeleteDone: (m) => handleDeleteDone(m),
-    onFeedSubscribe: (m) => { const fresh = addFeed(m); feedGateway(fresh ? m.channel : null); },
-    onFeedUnsubscribe: (m) => removeFeed(m),
+    onChannelDeletePropose: (m) => {
+      handleDeletePropose(m);
+    },
+    onChannelDeleteAgree: (m) => {
+      handleDeleteAgree(m);
+    },
+    onChannelDeleteDone: (m) => {
+      handleDeleteDone(m);
+    },
+    onFeedSubscribe: (m) => {
+      if (m.src === self.id) return;
+      addFeed(m); feedGateway(m.channel);
+    },
+    onFeedUnsubscribe: (m) => {
+      if (m.src === self.id) return;
+      removeFeed(m);
+    },
     onFeedForwarded: (m) => {
       if (m.kind === "feed-news") {
         const list = aiFeedBuf.get(m.channel) || [];
@@ -873,16 +1051,35 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     },
   });
 
+  function acceptRecall(m, fromId) {
+    const rec = recallProof(m, identity.verify);
+    if (!rec) return;
+    try {
+      if (!history.recall(m.msgId, m.channel, rec)) return;
+    } catch (err) {
+      console.warn('[history] recall not accepted:', err.code || err.name);
+      return;
+    }
+    const row = history.select(m.channel, new Set([m.msgId])).get(m.msgId);
+    if (!pendingRecall(row)) {
+      const fr = { type: 'recall', msgId: m.msgId, channel: m.channel, clientId: m.clientId, ts: m.ts };
+      for (const ws of browserSockets.values()) if (ws._channel === m.channel) sendBrowser(ws, fr);
+    }
+    relay.incoming(m, fromId);
+  }
+
   // The relay marks IDs seen before invoking callbacks. Commit first so a
   // failed write leaves neither a browser echo nor a poisoned retry.
   function acceptChat(m, fromId) {
+    if (m.rec !== undefined || m.recalled !== undefined || (m.channel !== undefined && !isValidChannel(m.channel))) return;
     let result;
     try { result = history.acceptChat(m); } catch (err) {
       console.warn("[history] chat not accepted:", err.code || err.name);
       return;
     }
     // A sync reply can precede the first live frame. Forward it without a second UI echo.
-    if (result && (result.added || m.path.length)) relay.incoming(m, fromId, { echo: result.added });
+    if (result?.confirmed) notifySync(result.confirmed.channel, [result.confirmed]);
+    if (result && !result.recalled && (result.added || m.path.length)) relay.incoming(m, fromId, { echo: result.added });
     return result?.storage;
   }
 
@@ -898,7 +1095,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
         content = await callOpenAIComplete(aiCfg, aiCfg.apiKey, messages);
       }
       const reply = {
-        type: "broadcast", kind: "ai-reply", channel: m.channel, id: makeId(self.id),
+        type: "broadcast", kind: "ai-reply", src: self.id, channel: m.channel, id: makeId(self.id),
         text: truncateText(content, MAX_TEXT), prompt: m.text, reqId: m.reqId, nick: "AI",
         ts: Date.now(), ttl: TTL_DEFAULT, path: [],
       };
@@ -906,7 +1103,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     } catch (err) {
       console.log(`[ai] 调用失败: ${err && (err.message || err)}`);
       const fallback = {
-        type: "broadcast", kind: "ai-reply", channel: m.channel, id: makeId(self.id),
+        type: "broadcast", kind: "ai-reply", src: self.id, channel: m.channel, id: makeId(self.id),
         text: `AI 暂时不可用：${err && err.message ? err.message : "未知错误"}`, prompt: m.text,
         reqId: m.reqId, nick: "AI", ts: Date.now(), ttl: TTL_DEFAULT, path: [],
       };
@@ -1160,28 +1357,50 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     const state = { stopped: false, timer: null, sock: null };
     peerSockets.set(n.id, state);
     // 节点间 P2P 走 wss:// 还是 ws://：优先看该 peer 自身 tls 标志；TLS_PEERS=1 时强制全部走 wss（用于全员启用 TLS 的网络）。
-    const peerTls = /^(1|true|yes|on)$/i.test(process.env.TLS_PEERS || "") ? true : (n.tls ? true : false);
+    const peerTls = forcePeerTls || n.tls === true;
+    const warnHandshake = (err) => {
+      const code = (err && err.code) || (err && err.message) || "error";
+      if (state.warnCode === code) return;
+      state.warnCode = code;
+      console.warn(`[tls] 对端 ${n.id} (${n.host}:${n.port}) wss 握手失败: ${code}；仅重试，不回退明文`);
+    };
     const connect = () => {
       if (state.stopped) return;
-      // 内网多节点用自签名证书，wss 握手时关闭远端证书严格校验（与 feed 代理同策略），否则握手会因不受信证书被拒。
-      const sock = new WebSocket(`${peerTls ? "wss" : "ws"}://${n.host}:${n.port}`, peerTls ? { rejectUnauthorized: false } : undefined);
+      const sock = peerTls
+        ? new WebSocket(`wss://${n.host}:${n.port}`, peerOptions)
+        : new WebSocket(`ws://${n.host}:${n.port}`);
       state.sock = sock;
-      sock.onopen = () => { broadcastVersion(); };
+      sock.on('upgrade', res => { state.modern = res.headers['x-lan-history'] === '2'; });
+      sock.onopen = () => {
+        state.warnCode = null;
+        broadcastVersion();
+        if (!state.modern) return beginSync(n.id, state);
+        state.challenge = randomBytes(16).toString('hex');
+        sendDirectPeer(n, { type: 'history-v2', src: self.id, op: 'hello', challenge: state.challenge });
+        for (const ws of wss.clients) if (ws._syncHello?.src === n.id) {
+          sendDirectPeer(n, { type: 'history-v2', src: self.id, op: 'ready', challenge: ws._syncHello.challenge });
+        }
+      };
       sock.onmessage = (event) => {
         const m = decode(event.data);
         if (!m) return;
+        if (handleSensitivePeer(sock, m)) return;
+        if (!state.modern && state.sock === sock && m.src === n.id && (isValidHistorySyncRequestBroadcast(m) || isValidHistorySyncReplyBroadcast(m))) return state.sync?.receive(m);
+        if (m.kind === 'recall') return isValidRecallBroadcast(m) && acceptRecall(m, n.id);
         if (m.kind === "ident") {
           if (isValidIdentBroadcast(m) && isFreshIdent(m) && identity.verify(m.pub, m.src + "|" + m.pub, m.sig)) relay.incoming(m, n.id);
           return;
         }
         if (m.kind === undefined && isValidBroadcast(m)) return acceptChat(m, n.id);
-        if (isValidCountBroadcast(m) || isValidRenameBroadcast(m) || isValidPresenceBroadcast(m) || isValidFileMetaBroadcast(m) || isValidFilePartBroadcast(m) || isValidFileRequestBroadcast(m) || isValidFileCancelBroadcast(m) || isValidReadBroadcast(m) || isValidChannelAnnounceBroadcast(m) || isValidChannelInterestBroadcast(m) || isValidRecallBroadcast(m) || isValidVersionUpdateBroadcast(m) || isValidFeedSubscribeBroadcast(m) || isValidFeedUnsubscribeBroadcast(m) || isValidFeedNewsBroadcast(m) || isValidFeedQuoteBroadcast(m) || isValidChatAtAiBroadcast(m) || isValidAiReplyBroadcast(m)) relay.incoming(m, n.id);
+        if (isValidCountBroadcast(m) || isValidRenameBroadcast(m) || isValidPresenceBroadcast(m) || isValidFileMetaBroadcast(m) || isValidFilePartBroadcast(m) || isValidFileRequestBroadcast(m) || isValidFileCancelBroadcast(m) || isValidReadBroadcast(m) || isValidChannelAnnounceBroadcast(m) || isValidChannelInterestBroadcast(m) || isValidVersionUpdateBroadcast(m)) relay.incoming(m, n.id);
       };
       const retry = () => {
+        state.sync?.close();
+        state.sync = state.incoming = state.challenge = null;
         if (state.stopped) return;
         state.timer = setTimeout(connect, 300);
       };
-      sock.onerror = () => {};
+      sock.onerror = (err) => { if (peerTls) warnHandshake(err); };
       sock.onclose = retry;
     };
     connect();
@@ -1190,7 +1409,6 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
   neighbors.forEach((n) => connectPeer(n));
 
   const root = resolve(publicDir);
-  const tlsOpts = resolveTlsOptions(cfg, dataDir);
   const discovery = discoveryEnabled && createDiscovery({
     nodeId: self.id,
     nick: cliNick || (browserSockets.size ? [...browserSockets.keys()][0] : "聊天室"),
@@ -1209,10 +1427,10 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
 
     if (url.startsWith("/file/")) {
       const fileId = url.slice("/file/".length);
-      const found = fileStore.read(fileId);
+      const found = isSafeFileId(fileId) && fileStore.read(fileId);
       if (!found) { res.writeHead(404); res.end("Not found"); return; }
       const meta = found.meta || {};
-      res.writeHead(200, { "Content-Type": meta.mime || "application/octet-stream", "Content-Length": found.buffer.length, "Content-Disposition": meta.name ? `attachment; filename="${encodeURIComponent(meta.name)}"` : undefined });
+      res.writeHead(200, { "Content-Type": meta.mime || "application/octet-stream", "Content-Length": found.buffer.length, "Content-Disposition": `attachment; filename="${encodeURIComponent(meta.name || fileId)}"` });
       res.end(found.buffer);
       return;
     }
@@ -1245,68 +1463,74 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
   const server = tlsOpts ? createHttpsServer(tlsOpts, handler) : createHttpServer(handler);
 
   const wss = new WebSocketServer({ server, maxPayload: 2 * 1024 * 1024 });
+  wss.on('headers', headers => headers.push('X-LAN-History: 2'));
   wss.on("connection", (ws) => {
     ws._key = null;
+    ws._challenge = randomBytes(16).toString("hex");
+    ws._helloUsed = false;
+    sendBrowser(ws, { type: "challenge", challenge: ws._challenge });
     ws.on("message", (raw) => {
+      if (ws.readyState !== WebSocket.OPEN || (ws._key && browserSockets.get(ws._key) !== ws)) return;
       const m = decode(raw);
       if (!m) return;
+      if (m.type === 'hello' && (ws._helloUsed || ws._syncHello)) return ws.close(4403, 'unauthorized');
 
       if (m.kind === "ident") {
         if (isValidIdentBroadcast(m) && isFreshIdent(m) && identity.verify(m.pub, m.src + "|" + m.pub, m.sig)) relay.incoming(m);
         return;
       }
 
-      if (m.kind === "history-sync-request") {
-        if (!isValidHistorySyncRequestBroadcast(m)) return;
-        if (m.src === self.id) return;
-        const known = new Set(m.ids);
-        const missing = history.list(m.channel).filter((mm) => !known.has(mm.id)).slice(-SYNC_MAX);
-        const reply = { type: "broadcast", kind: "history-sync-reply", id: makeId(self.id), src: self.id, channel: m.channel, messages: missing, ts: Date.now(), ttl: TTL_DEFAULT, path: [] };
-        sendDirectPeer({ id: m.src }, reply);
+      if (m.type === 'history-v2') return syncFrame(ws, m);
+      // Legacy replies have no correlation token. Only the socket we dialed can supply one.
+      if (m.kind === 'history-sync-reply') return;
+      if (m.kind === 'history-sync-request') {
+        const st = peerSockets.get(m.src);
+        if (!ws._key && st && !st.modern) st.sync?.receive(m);
         return;
       }
-      if (m.kind === "history-sync-reply") {
-        if (!isValidHistorySyncReplyBroadcast(m)) return;
-        let added = 0;
-        for (const mm of m.messages) {
-          if (!isValidHistoryItem(mm)) continue;
-          let inserted;
-          try { inserted = history.append(mm); } catch { return; }
-          if (inserted) {
-            added += 1;
-            const chat = { type: "chat", id: mm.id, clientId: mm.clientId, nick: mm.nick, text: mm.text, ts: mm.ts, channel: normalizeChannel(mm) };
-            for (const wsx of browserSockets.values()) if (wsx._channel === normalizeChannel(mm)) sendBrowser(wsx, chat);
-          }
-        }
-        if (added > 0) for (const wsx of browserSockets.values()) if (wsx._channel === m.channel) sendBrowser(wsx, { type: "history", channel: m.channel, messages: history.list(m.channel) });
-        return;
-      }
+      if (m.kind === 'recall') return isValidRecallBroadcast(m) && acceptRecall(m, m.src);
 
       const peerFromId = typeof m.src === "string" && m.src ? m.src : undefined;
-      if (m.kind === undefined && isValidBroadcast(m)) return acceptChat(m, peerFromId);
-      if (isValidCountBroadcast(m) || isValidRenameBroadcast(m) || isValidPresenceBroadcast(m) || isValidReadBroadcast(m) || isValidChannelAnnounceBroadcast(m) || isValidChannelInterestBroadcast(m) || isValidChannelDeleteProposeBroadcast(m) || isValidChannelDeleteAgreeBroadcast(m) || isValidChannelDeleteDoneBroadcast(m) || isValidRecallBroadcast(m) || isValidVersionUpdateBroadcast(m) || isValidChatAtAiBroadcast(m) || isValidAiReplyBroadcast(m)) { relay.incoming(m, peerFromId); return; }
+      if (ws._syncHello && handleSensitivePeer(ws, m)) return;
+      const peerChat = m.kind === undefined && isValidBroadcast(m);
+      const peerFile = m.type === 'broadcast' && !ws._key && ['file-meta','file-part','file-request','file-cancel'].includes(m.kind);
+      if (peerChat || peerFile || isValidRenameBroadcast(m) || isValidChannelAnnounceBroadcast(m) || isValidChannelInterestBroadcast(m)) {
+        const st = peerSockets.get(ws._syncHello?.src);
+        if (st?.incoming !== ws || st.stopped || st.sock.readyState !== WebSocket.OPEN) return;
+        if (peerChat) return acceptChat(m, ws._syncHello.src);
+        if (peerFile) {
+          if (isValidFilePartBroadcast(m)) return absorbPart(m.fileId, m.idx, m.payload, m.hash);
+          if (!isValidFileMetaBroadcast(m) && !isValidFileRequestBroadcast(m) && !isValidFileCancelBroadcast(m)) return;
+        }
+        return relay.incoming(m, peerFromId);
+      }
+      if (isValidCountBroadcast(m) || isValidPresenceBroadcast(m) || isValidReadBroadcast(m) || isValidVersionUpdateBroadcast(m)) { relay.incoming(m, peerFromId); return; }
 
       if (m.type === "channel-feeds-set") {
+        if (!access.allow(m.type, ws._verifiedPub)) return allowDenied(ws, m.type, { id: m.id, channel: m.channel });
         if (typeof m.channel === "string" && m.channel && typeof m.newsUrl === "string" && m.newsUrl.trim()) {
           channelFeeds.set(m.channel, { newsUrl: m.newsUrl.trim(), newsParser: ((p) => p === "csdn" || p === "jin10" ? p : "rss")(m.newsParser) });
-          sendBrowser(ws, { type: "feed-config-ack", channel: m.channel, ok: true });
+          sendBrowser(ws, { type: "feed-config-ack", id: m.id, channel: m.channel, ok: true });
         } else {
-          sendBrowser(ws, { type: "feed-config-ack", channel: m.channel, ok: false, error: "无效的 URL/频道" });
+          sendBrowser(ws, { type: "feed-config-ack", id: m.id, channel: m.channel, ok: false, error: "无效的 URL/频道" });
         }
         return;
       }
       if (m.type === "channel-feeds-reset") {
+        if (!access.allow(m.type, ws._verifiedPub)) return allowDenied(ws, m.type, { id: m.id, channel: m.channel });
         if (typeof m.channel === "string") channelFeeds.delete(m.channel);
-        sendBrowser(ws, { type: "feed-config-ack", channel: m.channel, ok: true, reset: true });
+        sendBrowser(ws, { type: "feed-config-ack", id: m.id, channel: m.channel, ok: true, reset: true });
         return;
       }
       if (m.type === "feed-probe") {
         const reply = result => sendBrowser(ws, { type: "feed-probe-result", id: m.id, channel: m.channel, ...result });
+        if (!access.allow(m.type, ws._verifiedPub)) return allowDenied(ws, m.type, { id: m.id, channel: m.channel });
         const url = typeof m.newsUrl === "string" ? m.newsUrl.trim() : "";
         const parser = ((p) => p === "csdn" || p === "jin10" ? p : "rss")(m.newsParser);
         (async () => {
           if (!url) { reply({ ok: false, error: "缺少新闻源 URL" }); return; }
-          if (!cfg.feed?.gateway || cfg.feed.mockSources) { reply({ ok: false, error: "测试解析需要开启真实源网关" }); return; }
+          if (!cfg.feed?.gateway) { reply({ ok: false, error: "测试解析需要开启真实源网关" }); return; }
+          if (cfg.feed.mockSources) { reply({ ok: false, error: "模拟源模式不抓取外部源，测试解析需要开启真实源网关" }); return; }
           try {
             const items = await fetchParseNews(url, parser, "probe");
             reply({ ok: true, count: items.length, titles: items.slice(0, 5).map((i) => i.title) });
@@ -1323,25 +1547,15 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
         if (!Number.isInteger(m.ts)) return;
         if (m.ts < Date.now() - RECALL_MAX_AGE_MS) return;
         const claim = m.clientId;
-        const authed = ws._key && typeof ws._key === "string" && ws._key.startsWith(claim + ":");
-        if (!authed) return;
         // 只能撤回自己声明的 clientId 所发消息，且帧需由本连接私钥签名——防止借他人 clientId 冒名撤回。
-        if (!ws._claimedId || claim !== ws._claimedId) return;
+        if (!ws._key || claim !== ws._key) return;
         // 身份签名校验：撤回者必须持有本连接 hello 时绑定的私钥，且签名覆盖 clientId/msgId 等字段，
         // 防止用他人 clientId 冒名撤回。
-        const rCanon = ["recall", String(m.channel || ""), String(m.clientId || ""), String(m.msgId || ""), String(m.ts || 0)];
-        if (!m.pub || !m.sig || !ws._pub || m.pub !== ws._pub || !identity.verify(m.pub, rCanon.join("|"), m.sig)) return;
-        // 强化：被撤回的消息必须是本 clientId 自己发出的——在本地历史中校验作者，防止冒名替他人撤回。
-        // 若该消息尚未收到（gossip 乱序可能是孤立 tombstone），则回退到 clientId 匹配（仅能撤自己声明的 clientId）。
-        const targets = history.list(m.channel).filter((mm) => mm && mm.id === m.msgId);
-        for (const t of targets) {
-          if (t.recalled) return; // 已撤回，忽略重复
-          if (String(t.clientId) !== String(claim)) return; // 不是 claim 发的，拒绝
-        }
+        if (!ws._verifiedPub || m.pub !== ws._verifiedPub) return;
         const recall = { type: "broadcast", kind: "recall", id: makeId(self.id), src: self.id,
           clientId: m.clientId, msgId: m.msgId, channel: m.channel, ts: m.ts, ttl: TTL_DEFAULT,
-          path: [] };
-        relay.incoming(recall);
+          pub: m.pub, sig: m.sig, path: [] };
+        acceptRecall(recall);
       } else if (m.type === "chat") {
         if (m.channel !== undefined && m.channel !== ws._channel) return;
         if (typeof m.sig !== "string" || !m.sig) return;
@@ -1353,7 +1567,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
           if (!m.pub || !m.sig || !ws._pub || m.pub !== ws._pub || !identity.verify(m.pub, canon.join("|"), m.sig)) return;
           // An old client may omit the channel. Never rebind an accepted ID on replay.
           if (m.channel === undefined && history.list().some(row => row.id === chat.id)) return;
-          const p = { type: "broadcast", id: chat.id, clientId: chat.clientId, nick: chat.nick, text: chat.text, ts: chat.ts, channel: ws._channel || DEFAULT_CHANNEL, ttl: TTL_DEFAULT, path: [] };
+          const p = { type: "broadcast", id: chat.id, clientId: chat.clientId, nick: chat.nick, text: chat.text, ts: chat.ts, channel: ws._channel || DEFAULT_CHANNEL, pub: ws._pub, ttl: TTL_DEFAULT, path: [] };
           const quote = browserQuote(chat.quote);
           if (quote) p.quote = quote;
           const storage = acceptChat(p);
@@ -1369,22 +1583,30 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
         // 校验失败即拒绝连接——防止用他人 clientId 冒名。
         const pub = m.pub && typeof m.pub === "string" ? m.pub : "";
         const sig = m.sig && typeof m.sig === "string" ? m.sig : "";
-        const canon = ["hello", clientId, browserNick, pub || ""];
-        if (!pub || !sig || !identity.verify(pub, canon.join("|"), sig)) {
-          try { ws.close(4403, "unauthorized"); } catch {}
-          return;
-        }
+        const legacy = m.challenge === undefined;
+        const reject = () => { try { ws.close(4403, "unauthorized"); } catch {} };
+        if (!clientId || !isValidIdentityPub(pub) || !sig) return reject();
+        const old = browserSockets.get(clientId);
+        if (legacy && (cfg.allowLegacyHello !== true || old?._verifiedPub)) return reject();
+        try {
+          if (legacy) {
+            if (!identity.verify(pub, ['hello', clientId, browserNick, pub].join('|'), sig) || !bindings.allowsLegacy(clientId)) return reject();
+          } else {
+            if (!ws._challenge || m.challenge !== ws._challenge || !bindings.check(clientId, pub, m.challenge, sig, browserNick).ok) return reject();
+            ws._verifiedPub = pub;
+          }
+        } catch { return reject(); }
+        ws._helloUsed = true;
+        ws._challenge = null;
         ws._pub = pub;
         ws._claimedId = clientId;
         ws._nick = effectiveNick;
-        const keyStr = clientId + ":" + effectiveNick;
-        ws._key = keyStr;
-        const old = browserSockets.get(keyStr);
+        ws._key = clientId;
+        browserSockets.set(clientId, ws);
         if (old && old !== ws) { try { old.close(); } catch {} }
-        browserSockets.set(keyStr, ws);
         if (clientId) nickMap.set(clientId, effectiveNick);
         ws._channel = DEFAULT_CHANNEL;
-        sendBrowser(ws, { type: "history", channel: ws._channel, messages: history.list(ws._channel) });
+        if (m.skipHistory !== true) recentHistory(ws, m.requestId);
         sendBrowser(ws, { type: "channels", list: [...knownChannels] });
         if (cliNick) sendBrowser(ws, { type: "nick", nick: cliNick });
         broadcastCount();
@@ -1395,17 +1617,24 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
         if (localVersion.build > ownVersion.build && localVersion.url) {
           sendBrowser(ws, { type: "version", build: localVersion.build, zip: localVersion.zip, url: localVersion.url });
         }
+      } else if (m.type === 'history-page') {
+        // An old ID that fitted in a history frame remains usable even if new sends reject it.
+        if (ws._key && ws._channel === m.channel && isValidChannel(m.channel) && Number.isSafeInteger(m.requestId)) {
+          recentHistory(ws, m.requestId, m.before);
+        }
       } else if (m.type === "switch_channel") {
-        if (isValidChannel(m.channel)) {
+        if (ws._key && isValidChannel(m.channel)) {
           ws._channel = m.channel;
           broadcastInterest();
-          sendBrowser(ws, { type: "history", channel: m.channel, messages: history.list(m.channel) });
+          recentHistory(ws, m.requestId);
           sendBrowser(ws, { type: "channels", list: [...knownChannels] });
-          syncHistoryFromNeighbor(m.channel);
+          if (ws._key) syncHistoryFromNeighbor(m.channel);
         }
       } else if (m.type === "new_channel") {
-        if (isValidChannel(m.channel) && !localChannels.has(m.channel)) {
+        if (!ws._verifiedPub) return allowDenied(ws, m.type, {channel:m.channel});
+        if (ws._key && isValidChannel(m.channel) && !localChannels.has(m.channel)) {
           localChannels.add(m.channel);
+          syncHistoryFromNeighbor(m.channel);
           broadcastInterest();
           relay.incoming({ type: "broadcast", kind: "channel-announce", channel: m.channel, src: self.id, id: makeId(self.id), ts: Date.now(), ttl: TTL_DEFAULT, path: [] });
         }
@@ -1416,81 +1645,106 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
           if (!ws._claimedId || m.clientId !== ws._claimedId) return;
           const nnCanon = ["rename", String(m.clientId || ""), String(m.nick || "")];
           if (!m.pub || !m.sig || !ws._pub || m.pub !== ws._pub || !identity.verify(m.pub, nnCanon.join("|"), m.sig)) return;
-          if (ws._key && browserSockets.get(ws._key) === ws) browserSockets.delete(ws._key);
           ws._nick = m.nick;
-          ws._key = m.clientId + ":" + m.nick;
-          browserSockets.set(ws._key, ws);
           nickMap.set(m.clientId, m.nick);
           broadcastRename(m.clientId, m.nick);
           broadcastPresence();
           pushUsers();
         }
-      } else if (m.type === "favorite_add") {
-        if (m.msg && typeof m.msg.id === "string") favorites.add(m.msg);
-        sendBrowser(ws, { type: "favorites", list: favorites.list() });
-      } else if (m.type === "favorite_remove") {
-        if (typeof m.id === "string") favorites.remove(m.id);
-        sendBrowser(ws, { type: "favorites", list: favorites.list() });
-      } else if (m.type === "favorite_list") {
-        sendBrowser(ws, { type: "favorites", list: favorites.list() });
+      } else if (m.type === "favorite_add" || m.type === "favorite_remove" || m.type === "favorite_list") {
+        const pub = ws._verifiedPub;
+        if (!isValidIdentityPub(pub)) return;
+        const reply = (ok, error) => sendBrowser(ws, {
+          type: "favorites",
+          ok,
+          ...(error ? { error } : {}),
+          locked: favorites.locked,
+          encrypted: favorites.encrypted,
+          list: favorites.locked ? [] : favorites.list(pub),
+        });
+        if (favorites.locked) { reply(false, "locked"); return; }
+        try {
+          if (m.type === "favorite_add") {
+            if (!favorites.add(pub, m.msg, { idempotent: true })) return reply(false, 'invalid');
+            reply(true);
+          } else if (m.type === "favorite_remove") {
+            if (!favorites.remove(pub, m.id, { idempotent: true })) return reply(false, 'invalid');
+            reply(true);
+          } else {
+            reply(true);
+          }
+        } catch (e) {
+          reply(false, e && e.message === "favorites-locked" ? "locked" : "error");
+        }
       } else if (m.type === "channel-delete-propose") {
+        if (!access.allow(m.type, ws._verifiedPub)) return allowDenied(ws, m.type, { channel: m.channel });
         if (isValidChannel(m.channel) && m.channel !== DEFAULT_CHANNEL) {
           const voters = [self.id, ...relay.channelSubscribers(m.channel)].filter((v, i, a) => a.indexOf(v) === i);
           const reqId = makeId(self.id);
           relay.incoming({ type: "broadcast", kind: "channel-delete-propose", id: reqId, src: self.id, channel: m.channel, voters, ts: Date.now(), ttl: TTL_DEFAULT, path: [] });
         }
       } else if (m.type === "channel-delete-agree") {
+        if (!access.allow(m.type, ws._verifiedPub)) return allowDenied(ws, m.type, { channel: m.channel, reqId: m.reqId });
         if (isValidChannel(m.channel) && m.channel !== DEFAULT_CHANNEL && typeof m.reqId === "string") {
           const p = pendingDeletes.get(m.reqId);
           if (p && p.voters.has(self.id)) relay.incoming({ type: "broadcast", kind: "channel-delete-agree", id: makeId(self.id), src: self.id, channel: m.channel, reqId: m.reqId, ts: Date.now(), ttl: TTL_DEFAULT, path: [] });
         }
-      } else if (m.type === "broadcast" && m.kind === "file-meta") {
-        if (!(isSafeFileId(m.fileId) && Number.isInteger(m.size) && m.size >= 0)) return;
-        if (m.size > MAX_FILE_SIZE) { sendBrowser(ws, { type: "file_error", fileId: m.fileId, message: "文件超过 50MB，已拒绝" }); return; }
-        sourceParts.set(m.fileId, []);
-        if (Number.isInteger(m.chunks) && m.chunks > 0 && m.chunks <= MAX_FILE_CHUNKS) sourceChunks.set(m.fileId, m.chunks);
-        relay.incoming(m);
+      } else if (m.type === 'broadcast' && ['file-meta','file-part','file-cancel'].includes(m.kind)) {
+        if (!ws._verifiedPub || !isSafeFileId(m.fileId) || (m.clientId !== undefined && m.clientId !== ws._key) ||
+            (m.channel !== undefined && m.channel !== ws._channel)) return;
+        const active = sourceChunks.get(m.fileId);
+        if (active?.chunks && (active.owner !== ws._key || active.channel !== ws._channel)) return;
+        if (m.kind === 'file-meta') {
+          if (m.clientId !== ws._key || !Number.isInteger(m.size) || m.size < 0) return;
+          if (m.size > MAX_FILE_SIZE) return sendBrowser(ws, { type: 'file_error', fileId: m.fileId, message: '文件超过 50MB，已拒绝' });
+          relay.incoming({ ...m, src:self.id, path:[], clientId:ws._key, srcNick:ws._nick, channel:ws._channel });
+          const transfer = sourceChunks.get(m.fileId);
+          if (transfer?.chunks) transfer.owner = ws._key;
+          return;
+        }
+        if (active?.owner !== ws._key) return;
+        if (m.kind === 'file-part') return absorbPart(m.fileId, m.idx, m.payload, m.hash);
+        if (isValidFileCancelBroadcast(m)) relay.incoming({ ...m, src:self.id, path:[] });
         return;
-      } else if (m.type === "broadcast" && m.kind === "file-part") {
-        if (!(isSafeFileId(m.fileId) && Number.isInteger(m.idx) && m.idx >= 0 && typeof m.payload === "string" && m.payload.length > 0)) return;
-        absorbPart(m.fileId, m.idx, m.payload, m.hash);
-        return;
-      } else if (m.type === "broadcast" && m.kind === "file-request") {
-        if (!(isSafeFileId(m.fileId) && Array.isArray(m.missing) && m.missing.length > 0)) return;
-        relay.incoming(m);
-        return;
-      } else if (m.type === "broadcast" && m.kind === "file-cancel") {
-        if (!isSafeFileId(m.fileId)) return;
-        cancelLocalFile(m.fileId);
-        relay.incoming(m);
-        return;
-      } else if (m.type === "broadcast" && (m.kind === "feed-subscribe" || m.kind === "feed-unsubscribe")) {
-        const valid = m.kind === "feed-subscribe" ? isValidFeedSubscribeBroadcast(m) : isValidFeedUnsubscribeBroadcast(m);
-        if (!valid) return;
-        const feed = m.kind === "feed-subscribe"
-          ? { type: "feed-subscribed", channel: m.channel, feedType: m.feedType, topic: m.topic }
-          : { type: "feed-unsubscribed", channel: m.channel, feedType: m.feedType, topic: m.topic };
+      } else if (isValidChatAtAiBroadcast(m) || isValidFeedSubscribeBroadcast(m) || isValidFeedUnsubscribeBroadcast(m)) {
+        const gateway = access.allow(m.kind, ws._verifiedPub);
+        if (!ws._verifiedPub || (!gateway && (m.kind === 'chat-at-ai' || (cfg.feed?.gateway && !mockSources)))) {
+          return allowDenied(ws, m.kind, {id:m.id, channel:m.channel, reqId:m.reqId});
+        }
+        // Browser src is a client ID, never a node credential.
+        m.src = self.id;
+        m.path = [];
+        if (m.kind === 'chat-at-ai') {
+          m.nick = ws._nick;
+          return relay.incoming(m);
+        }
+        const feed = { type: m.kind === 'feed-subscribe' ? 'feed-subscribed' : 'feed-unsubscribed',
+          id: m.id, channel: m.channel, feedType: m.feedType, topic: m.topic };
         // 登记该浏览器对 (channel, topic) 的订阅，供 onFeedForwarded 按订阅匹配投递（而非仅按当前频道）
         if (!ws._feeds) ws._feeds = new Map();
         let perChannel = ws._feeds.get(m.channel);
         if (!perChannel) { perChannel = new Set(); ws._feeds.set(m.channel, perChannel); }
         if (m.kind === "feed-subscribe") perChannel.add(m.topic);
         else { perChannel.delete(m.topic); if (perChannel.size === 0) ws._feeds.delete(m.channel); }
+        let fresh = false;
+        if (m.kind === "feed-subscribe") {
+          fresh = addFeed(m);
+          if (fresh) seenFeed.delete(m.channel);
+        } else removeFeed(m);
         sendBrowser(ws, feed);
-        relay.incoming(m);
-        return;
-      } else if (m.type === "broadcast" && (m.kind === "feed-news" || m.kind === "feed-quote")) {
-        const valid = m.kind === "feed-news" ? isValidFeedNewsBroadcast(m) : isValidFeedQuoteBroadcast(m);
-        if (!valid) return;
-        relay.incoming(m);
-        return;
-      } else if (m.type === "broadcast" && m.kind === "chat-at-ai") {
-        if (!isValidChatAtAiBroadcast(m)) return;
-        relay.incoming(m);
+        // Local-only subscriptions must not trigger a remote gateway fetch.
+        if (gateway) relay.incoming(m);
+        if (fresh) feedGateway(m.channel);
         return;
       }
     });
     function unregister() {
+      ws._challenge = null;
+      for (const st of peerSockets.values()) if (st.incoming === ws) {
+        st.sync?.close();
+        st.incoming = null;
+        st.sync = null;
+      }
       if (browserSockets.get(ws._key) === ws) browserSockets.delete(ws._key);
     }
     ws.on("close", unregister);
@@ -1508,6 +1762,11 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     sweepPulls();
   }, COUNT_INTERVAL_MS);
 
+  cleanupFiles();
+  for (const id of fileStore.pendingHistory(self.id)) {
+    const saved = isSafeFileId(id) && fileStore.read(id);
+    if (saved) retryPublication(saved.meta);
+  }
   const cleanupTimer = setInterval(cleanupFiles, FILE_TTL_MS);
 
   startFeedTimer();
@@ -1532,6 +1791,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
           for (const st of peerSockets.values()) {
             try {
               st.stopped = true;
+              st.sync?.close();
               if (st.timer) clearTimeout(st.timer);
               if (st.sock && st.sock.readyState === WebSocket.OPEN) st.sock.close();
             } catch {}
@@ -1551,8 +1811,13 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  const cli = parseCliArgs(process.argv);
-  const cfg = loadConfig(cli.config, cli.id);
-  const { id, port, protocol } = await startNode({ cfg });
-  console.log(`[node] ${id} 已启动，监听 ${protocol}://127.0.0.1:${port}`);
+  try {
+    const cli = parseCliArgs(process.argv);
+    const cfg = loadConfig(cli.config, cli.id);
+    const { id, port, protocol } = await startNode({ cfg });
+    console.log(`[node] ${id} 已启动，监听 ${protocol}://127.0.0.1:${port}`);
+  } catch (e) {
+    console.error("[node] 启动失败：", String(e && e.message || e));
+    process.exit(1);
+  }
 }

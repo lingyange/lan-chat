@@ -65,6 +65,35 @@ test("replace atomically with a private previous snapshot", t => {
   for (const path of [file, file + ".bak"]) assert.equal(statSync(path).mode & 0o777, 0o600);
 });
 
+test('channel deletion refuses locked or paused history and preserves its snapshot', t => {
+  const { file, open } = fixture(t);
+  open(keys(1)).append({ id: 'keep', channel: 'private' });
+  const encrypted = readFileSync(file);
+  assert.throws(() => open(keys(2)).removeByChannel('private'));
+  assert.deepEqual(readFileSync(file), encrypted);
+  const legacy = JSON.stringify([{ id: 'keep', channel: 'private' }]);
+  writeFileSync(file, legacy);
+  const paused = open();
+  assert.throws(() => paused.removeByChannel('private'));
+  assert.equal(paused.list('private')[0].id, 'keep');
+  assert.equal(readFileSync(file, 'utf8'), legacy);
+});
+
+test('GC retries history removal after write failure without changing live rows', t => {
+  const { file, open } = fixture(t);
+  const h = open();
+  h.append({ id: 'file:old', fileId: 'old' });
+  h.append({ id: 'chat', text: 'keep' });
+  const snapshot = readFileSync(file);
+  writeFileSync(file, 'changed');
+  const remove = () => h.removeByFileIds(new Set(['old']));
+  assert.throws(remove, /history/i);
+  assert.deepEqual(h.list().map(m => m.id), ['file:old', 'chat']);
+  writeFileSync(file, snapshot);
+  remove();
+  assert.deepEqual(open().list().map(m => m.id), ['chat']);
+});
+
 test("backup failure leaves primary intact", t => {
   const { file, open } = fixture(t);
   const h = open();
@@ -84,20 +113,24 @@ test("legacy private plaintext without a key survives unrelated network chat", {
   process.env = { ...env, STORAGE_PASSPHRASE: "", CHANNEL_PASSES: "{}" };
   let node, ws;
   try {
-    node = await startNode({ cfg, dataDir, publicDir: dataDir, shareDir: dataDir });
+    node = await startNode({ cfg, dataDir, publicDir: dataDir, shareDir: dataDir, listenHost: cfg.self.host, discoveryEnabled: false });
     assert.equal(node.history.list("private")[0].id, "old");
     const { pubB64: pub, sign } = createIdentity({ dataDir, nodeId: "browser" });
     ws = new WebSocket(`ws://127.0.0.1:${node.port}`);
     await new Promise((resolve, reject) => {
       t.signal.addEventListener("abort", () => reject(t.signal.reason), { once: true });
       ws.onerror = reject;
-      ws.onopen = () => {
-        const sender = { clientId: "alicecl", nick: "alice", pub };
-        const ts = Date.now();
-        ws.send(JSON.stringify({ ...sender, type: "hello", sig: sign(`hello|alicecl|alice|${pub}`) }));
-        ws.send(JSON.stringify({ ...sender, type: "chat", text: "ping", ts, sig: sign(`chat||alicecl|alice|ping|${ts}|`) }));
+      ws.onopen = () => {};
+      ws.onmessage = e => {
+        const m = JSON.parse(e.data);
+        if (m.type === "challenge") {
+          const sender = { clientId: "alicecl", nick: "alice", pub };
+          const ts = Date.now();
+          ws.send(JSON.stringify({ ...sender, type: "hello", challenge: m.challenge, sig: sign(`hello|alicecl|alice|${pub}|${m.challenge}`) }));
+          ws.send(JSON.stringify({ ...sender, type: "chat", text: "ping", ts, sig: sign(`chat||alicecl|alice|ping|${ts}|`) }));
+        }
+        if (m.type === "chat") resolve();
       };
-      ws.onmessage = e => { if (JSON.parse(e.data).type === "chat") resolve(); };
     });
     assert.equal(node.history.list("general")[0].text, "ping");
     assert.ok(readFileSync(file, "utf8") === legacy);
@@ -195,7 +228,7 @@ for (const invalid of ["salt", "channel config"]) {
     t.after(() => { process.env = env; });
     const cfg = { self: { id: "test", host: "127.0.0.1", port: 0 }, peers: [] };
     await assert.rejects(async () => {
-      const n = await startNode({ cfg, dataDir, publicDir: dataDir, shareDir: dataDir });
+      const n = await startNode({ cfg, dataDir, publicDir: dataDir, shareDir: dataDir, listenHost: cfg.self.host, discoveryEnabled: false });
       n.close();
     }, invalid === "salt" ? /enc-salt/ : /CHANNEL_PASSES/);
     assert.deepEqual(readFileSync(salt), bytes);

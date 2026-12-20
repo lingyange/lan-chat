@@ -81,7 +81,14 @@ async function signFields(fields) {
 async function signOutbound(m) {
   if (!idPubB64) return m;
   let canon = null;
-  if (m.type === "hello") canon = ["hello", String(m.clientId || ""), String(m.nick || ""), idPubB64];
+  if (m.type === "hello") {
+    if (ws && ws._challenge) {
+      m.challenge = ws._challenge;
+      canon = ["hello", String(m.clientId || ""), String(m.nick || ""), idPubB64, String(ws._challenge)];
+    } else {
+      canon = ["hello", String(m.clientId || ""), String(m.nick || ""), idPubB64];
+    }
+  }
   else if (m.type === "chat") canon = ["chat", String(m.channel || ""), String(m.clientId || ""), String(m.nick || ""), String(m.text || ""), String(m.ts || 0), String(m.id || "")];
   else if (m.type === "recall") canon = ["recall", String(m.channel || ""), String(m.clientId || ""), String(m.msgId || ""), String(m.ts || 0)];
   else if (m.type === "rename") canon = ["rename", String(m.clientId || ""), String(m.nick || "")];
@@ -100,7 +107,7 @@ function applyNick(n) {
 
 $("#myNick").textContent = nick;
 
-let localSeq = 0;
+const feedRequestId = () => 'f' + crypto.getRandomValues(new Uint32Array(4)).join('-');
 let ws;
 const seen = new Set();
 const favIds = new Set();
@@ -130,6 +137,7 @@ function persistPrivateChannels() { try { localStorage.setItem("p2p_private_chan
 function chanKeyFor(type, name) { return type === "private" ? "priv:" + name : name; }
 function chanKey() { return chanKeyFor(currentType, currentChannel); }
 const feedSubs = new Set(); // 当前频道已订阅的 topic（news 或 stock ticker）
+const feedRequests = new Map();
 let store = OfflineStore.create();
 let online = false;
 let view = 0;
@@ -237,24 +245,31 @@ function displayNick(clientId, fallback) {
   return (n && n.length) ? n : fallback;
 }
 
-async function persist(m) {
-  try {
-    const ch = chanKey();
-    await store.upsertMessage(Object.assign({}, m, { channel: ch }));
-  } catch (e) {}
+// Encryption spans multiple IndexedDB transactions. A recall must finish after any pending write.
+const writes = new Map();
+function writeMessage(channel, id, action) {
+  const key = JSON.stringify([channel, id]);
+  const pending = (writes.get(key) || Promise.resolve()).then(action).catch(() => {});
+  writes.set(key, pending);
+  pending.then(() => { if (writes.get(key) === pending) writes.delete(key); });
+}
+function persist(m) {
+  const channel = chanKey();
+  writeMessage(channel, m.id, () => store.upsertMessage({ ...m, channel }));
 }
 
 // 遍历 #messages 子元素按 data-id 等值匹配（禁止把对端可控的 id 拼进 CSS 选择器，防选择器注入）
 function findMsgEl(id) {
   const rows = document.querySelectorAll("#messages .msg");
-  for (const row of rows) if (row.dataset.id === String(id)) return row;
+  for (const row of rows) if ((row.dataset.id ?? row.dataset.fileKey) === String(id)) return row;
   return null;
 }
 
 // channel 参数来自 recall 帧，避免跨频道撤回把标记写进当前频道（内部按频道类型隔离键标记 store）
 function recallMessage(msgId, channel) {
   const ch = channel || "general";
-  store.markRecalled(ch, msgId).catch(() => {});
+  recalledIds.add(JSON.stringify([ch, msgId]));
+  writeMessage(ch, msgId, () => store.markRecalled(ch, msgId));
   if (currentType !== "public" || currentChannel !== ch) return;
   const row = findMsgEl(msgId);
   if (row) {
@@ -274,18 +289,24 @@ async function renderChannelFromStore(ch) {
   $("#messages").textContent = "";
   
   let list;
-  try { list = await store.getAll(ch); }
+  try { list = publicReady() ? [] : await store.getAll(ch); }
   catch { toast("本地历史读取失败", "error"); return; }
   if (origin !== view || ch !== chanKey()) return;
   // 持久化后端(IndexedDB)的 getAll 按主键 [channel,id] 字典序返回——makeId 的序列号是递增字符串，
   // 字典序下 10 < 2，导致 seq 位数增长后最新消息反被排到最前。统一按 ts 时间序稳定排序
   //（ts 相同用 id 兜底），使内存/IndexedDB 两种后端行为一致。
   list.sort(tsCmp);
+  if (currentType === 'public' && list.length > 50) {
+    localEarlier = list.slice(0, -50);
+    list = list.slice(-50);
+    earlier.disabled = false;
+    $('#messages').appendChild(earlier);
+  }
   // 切回本频道时重现期间收到的 feed 资讯（新闻/行情）。聊天与资讯按 ts 交错合并：
   // 实时渲染是“边到边插”，后发的个人消息会排在已到新闻之下；重建若先渲染全部聊天再垫新闻，
   // 会把聊天整体顶到已到新闻上方，与实时次序相反。故合并后统一按 ts 排序。
   const items = [];
-  for (const m of list) items.push({ kind: (m.fileId && m.text === undefined) ? "file" : "chat", m });
+  for (const m of list) items.push({ kind: (!m.recalled && m.fileId && m.text === undefined) ? "file" : "chat", m });
   for (const fm of (feedHistory.get(ch) || [])) items.push({ kind: "feed", m: fm });
   for (const am of (aiHistory.get(ch) || [])) items.push({ kind: "ai", m: am });
   // 混合序：聊天/文件/行情(RSS 实时)以到帧 ts 排；资讯以新闻发布时间 pubDate 排（旧在上、新在下）。
@@ -316,7 +337,7 @@ function chatStatus(id, text) {
   el.textContent = text;
 }
 
-function render(m, save = true) {
+function render(m, save = true, before) {
   if (!m || !m.id || seen.has(m.id)) return;
   seen.add(m.id);
   if (save) persist(m);
@@ -393,20 +414,34 @@ function render(m, save = true) {
     }
   }
   row.appendChild(content);
-  $("#messages").appendChild(row);
-  $("#messages").scrollTop = $("#messages").scrollHeight;
+  insertMessage(row, before);
 }
 
-function renderFile(m) {
+function insertMessage(row, before) {
+  const box = $('#messages');
+  const follow = before === undefined && box.scrollHeight - box.scrollTop - box.clientHeight < 32;
+  box.insertBefore(row, before ?? null);
+  if (follow) box.scrollTop = box.scrollHeight;
+}
+
+function renderFile(m, before) {
   if (!m || !m.fileId) return;
-  const key = m.id || (m.type + ":" + m.fileId);
+  const key = m.id || ('file:' + m.fileId);
   if (seen.has(key)) return;
   seen.add(key);
-  persist(m);
+  // Older live frames carried only the file ID, not the publication's history ID.
+  const existing = [...$('#messages').children].find(el => el.dataset.fileId === m.fileId);
+  if (existing) {
+    if (m.id) existing.dataset.fileKey = key;
+    return;
+  }
+  persist({ ...m, id: key });
   const url = m.url || "/file/" + m.fileId;
   const isImage = m.mime && m.mime.startsWith("image/") && m.size <= INLINE_MAX;
   const row = document.createElement("div");
   row.className = "msg " + (isImage ? "img" : "file");
+  row.dataset.fileKey = key;
+  row.dataset.fileId = m.fileId;
   if (m.clientId) row.dataset.clientid = m.clientId;
   if (m.clientId && m.clientId === myClientId) row.classList.add("own");
   const isOwn = m.clientId === myClientId;
@@ -434,8 +469,7 @@ function renderFile(m) {
     content.appendChild(a);
   }
   row.appendChild(content);
-  $("#messages").appendChild(row);
-  $("#messages").scrollTop = $("#messages").scrollHeight;
+  insertMessage(row, before);
 }
 
 function refreshNickNames(clientId) {
@@ -463,17 +497,27 @@ function jumpToMessage(id) {
 }
 
 function toggleFav(m) {
-  if (!publicReady()) return;
+  if (!publicReady() || currentType === "private") return;
+  // 收藏只发本地节点，仅带正文所需字段；不携带文件/图片/附件，避免收藏帧外发或夹带大字段
+  if (m && (m.fileId || m.url || m.private)) return;
   const add = !favIds.has(m.id);
-  if (add) ws.send(JSON.stringify({ type: "favorite_add", msg: m }));
-  else ws.send(JSON.stringify({ type: "favorite_remove", id: m.id }));
+  if (add) {
+    const fav = { id: m.id, nick: m.nick, text: m.text, ts: m.ts, clientId: m.clientId, channel: m.channel };
+    ws.send(JSON.stringify({ type: "favorite_add", msg: fav }));
+  } else ws.send(JSON.stringify({ type: "favorite_remove", id: m.id }));
 }
 
-function renderFavPanel(list) {
+function renderFavPanel(list, status = {}) {
   favIds.clear();
   list.forEach((m) => favIds.add(m.id));
   const box = $("#favList");
   box.innerHTML = "";
+  const notice = document.createElement("div");
+  notice.className = "favnotice";
+  if (status.locked) notice.textContent = "收藏已锁定：存储口令不匹配或文件损坏，无法读取或保存";
+  else if (status.error) notice.textContent = "收藏操作失败：" + status.error;
+  else if (status.encrypted === false) notice.textContent = "未启用加密，仅存于本节点内存";
+  if (notice.textContent) box.appendChild(notice);
   list.forEach((m) => {
     const row = document.createElement("div");
     row.className = "msg favrow";
@@ -494,6 +538,137 @@ function renderFavPanel(list) {
   });
 }
 
+const recalledIds = new Set();
+let historySerial = 0, pendingPage, historyDirty = false;
+let oldestId, latestId, moreHistory = false, historyLoaded = false;
+let localEarlier = [];
+// An initially empty room can receive a long series of sync batches. Until the
+// reader asks for older rows, only the last window of that backfill is visible.
+let initialBackfill;
+const earlier = document.createElement('button');
+earlier.id = 'loadEarlier';
+earlier.type = 'button';
+earlier.textContent = '加载更早消息';
+earlier.onclick = () => {
+  if (pendingPage) return;
+  if (publicReady() && moreHistory) {
+    initialBackfill = undefined;
+    requestPage({ older: true, before: oldestId });
+  }
+  else if (localEarlier.length) {
+    const box = $('#messages');
+    earlier.remove();
+    const anchor = box.firstChild;
+    const top = anchor?.getBoundingClientRect().top;
+    for (const m of localEarlier.splice(-50)) mergeMessage(currentChannel, m, m.recalled, anchor);
+    if (localEarlier.length) box.insertBefore(earlier, box.firstChild);
+    if (anchor) box.scrollTop += anchor.getBoundingClientRect().top - top;
+  }
+};
+
+function beginPage(options = {}) {
+  earlier.disabled = true;
+  pendingPage = { ...options, requestId: ++historySerial };
+  return pendingPage.requestId;
+}
+
+function requestPage(options) {
+  ws.send(JSON.stringify({ type: 'history-page', channel: currentChannel,
+    requestId: beginPage(options), before: options.before }));
+}
+
+function refreshHistory(recheck = false) {
+  if (!publicReady()) return;
+  if (pendingPage) {
+    historyDirty = recheck || historyDirty === 'recheck' ? 'recheck' : 'latest';
+    return;
+  }
+  historyDirty = false;
+  requestPage({ stop: recheck ? oldestId : latestId });
+}
+
+async function localRecall(channel, msg) {
+  if (msg.recalled) return true;
+  try { return !!(await store.getMessage(channel, msg.id))?.recalled; }
+  catch { return true; }
+}
+
+function mergeMessage(channel, msg, recalled, before) {
+  if (recalled || recalledIds.has(JSON.stringify([channel, msg.id]))) {
+    if (msg.recalled) recallMessage(msg.id, channel);
+    render({ id: msg.id, nick: msg.nick, clientId: msg.clientId, ts: msg.ts, recalled: true }, false, before);
+  } else if (msg.fileId && msg.text === undefined) renderFile(msg, before);
+  else render(msg, true, before);
+}
+
+async function receivePage(m, channel) {
+  const page = pendingPage;
+  if (!page || page.requestId !== m.requestId || page.reading || !Array.isArray(m.messages) || m.messages.length > 50) return;
+  page.reading = true;
+  const rows = m.messages.filter(r => r && typeof r.id === 'string' && r.id && !r.private &&
+    r.channelType !== 'private' && (r.channel === undefined || r.channel === channel));
+  // Memory-only node channels may be empty after restart. Keep the local archive accessible.
+  if (!historyLoaded && !rows.length) {
+    const cached = await store.getAll(channel).catch(() => []);
+    if (pendingPage !== page || !publicReady()) return;
+    localEarlier = cached.filter(r => !seen.has(r.id)).sort(tsCmp);
+  }
+  const recalls = await Promise.all(rows.map(r => localRecall(channel, r)));
+  if (pendingPage !== page || !publicReady()) return;
+  const box = $('#messages');
+  const follow = !page.older && (!historyLoaded || box.scrollHeight - box.scrollTop - box.clientHeight < 32);
+  const anchor = !follow && [...box.children].find(el => el !== earlier && el.getBoundingClientRect().bottom > box.getBoundingClientRect().top);
+  const top = anchor && anchor.getBoundingClientRect().top;
+  earlier.remove();
+  if (!historyLoaded && !rows.length) initialBackfill = new Set();
+  // An empty reconnect response doesn't supersede the visible window or its cursor.
+  const replaceWindow = initialBackfill && rows.length > 0;
+  if (replaceWindow) {
+    const keep = new Set(rows.map(row => row.id));
+    for (const id of initialBackfill) {
+      if (keep.has(id)) continue;
+      initialBackfill.delete(id);
+      findMsgEl(id)?.remove();
+      seen.delete(id);
+    }
+  }
+  const first = rows[0]?.id;
+  const hasMore = !!first && first !== page.before && m.hasMore === true;
+  let before = m.reset ? null : page.older || !historyLoaded ? box.firstChild : page.before ? findMsgEl(page.before) : null;
+  const stop = m.reset || initialBackfill ? -1 : rows.findIndex(r => r.id === page.stop);
+  // A resolved candidate can fill a hole between already visible messages.
+  const reachedStart = stop >= 0 && page.stop === oldestId && !moreHistory;
+  const start = stop < 0 || reachedStart ? 0 : rows.findIndex(row => seen.has(row.id));
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (initialBackfill && !seen.has(row.id)) initialBackfill.add(row.id);
+    if (i < start) {
+      if (row.recalled) recallMessage(row.id, channel);
+      continue;
+    }
+    mergeMessage(channel, row, recalls[i], before);
+    before = findMsgEl(row.id) || before;
+  }
+  if (!historyLoaded && !rows.length) {
+    for (const row of localEarlier.splice(-50)) mergeMessage(channel, row, row.recalled, before);
+  }
+  // Keep the user's backward cursor independent of the temporary gap-fill cursor.
+  const gap = !m.reset && !initialBackfill && page.stop !== undefined && stop < 0 && hasMore;
+  if (m.reset || replaceWindow || page.older || reachedStart || !historyLoaded || !oldestId) {
+    oldestId = first ?? oldestId;
+    moreHistory = hasMore;
+  }
+  if (m.reset || (!page.older && !page.before && rows.length)) latestId = rows.at(-1)?.id;
+  historyLoaded = true;
+  pendingPage = null;
+  if (moreHistory || localEarlier.length) box.insertBefore(earlier, box.firstChild);
+  if (follow) box.scrollTop = box.scrollHeight;
+  else if (anchor) box.scrollTop += anchor.getBoundingClientRect().top - top;
+  if (gap) requestPage({ stop: page.stop, before: first });
+  else if (historyDirty) refreshHistory(historyDirty === 'recheck');
+  else earlier.disabled = false;
+}
+
 async function checkDefaultChannel() {
   if (view !== 0) return;
   switching = true;
@@ -507,6 +682,9 @@ async function checkDefaultChannel() {
 
 function connect(url) {
   online = false;
+  feedRequests.clear();
+  pendingPage = null;
+  historyDirty = false;
   inFlight.clear();
   windowEnd = 0;
   // Offline composition must not depend on a successful WebSocket handshake.
@@ -518,13 +696,26 @@ function connect(url) {
     $("#conn").textContent = "已连接 " + url;
     $("#conn").classList.add("ok");
     try { await ensureClientIdentity(); } catch (e) { toast("生成浏览器身份失败：" + String(e && e.message || e), "error"); }
+    if (!ws._challenge) {
+      await new Promise((resolve) => {
+        let done = false, timer = null;
+        const finish = () => { if (done) return; done = true; clearTimeout(timer); ws._challengeTimer = null; ws._challengeWait = null; resolve(); };
+        ws._challengeWait = finish;
+        timer = setTimeout(finish, 1500);
+        ws._challengeTimer = timer;
+        if (done) { clearTimeout(timer); ws._challengeTimer = null; }
+      });
+    }
+    if (socket !== ws || socket.readyState !== WebSocket.OPEN) return;
     const hello = await signOutbound({ type: "hello", nick, clientId: myClientId });
     await ready;
     if (socket !== ws || socket.readyState !== WebSocket.OPEN) return;
+    if (!switching && currentType === 'public' && currentChannel === 'general') hello.requestId = beginPage({stop: oldestId});
+    else hello.skipHistory = true;
     socket.send(JSON.stringify(hello));
     online = true;
     if (switching) return;
-    if (currentType === "public" && currentChannel !== "general") socket.send(JSON.stringify({ type: "switch_channel", channel: currentChannel }));
+    if (currentType === "public" && currentChannel !== "general") socket.send(JSON.stringify({ type: "switch_channel", channel: currentChannel, requestId: beginPage({stop: oldestId}) }));
     flushOutbox();
     restoreFeedSubsFor(currentChannel);
     renderFeedList();
@@ -534,11 +725,18 @@ function connect(url) {
         resubChannel(channel, new Set(topics));
       }
     }
-    renderChannelFromStore(chanKey());
+    if (!historyLoaded && !seen.size) renderChannelFromStore(chanKey());
   };
   ws.onmessage = (e) => {
-    if (socket !== ws) return;
+    if (socket !== ws || socket.readyState !== WebSocket.OPEN) return;
     let m; try { m = JSON.parse(e.data); } catch { return; }
+    if (m.type === "challenge") {
+      ws._challenge = m.challenge;
+      const wait = ws._challengeWait;
+      if (wait) { try { wait(); } catch {} }
+      else if (ws._challengeTimer) { clearTimeout(ws._challengeTimer); ws._challengeTimer = null; }
+      return;
+    }
     const ch = m.channel === undefined ? "general" : m.channel;
     const active = !switching && currentType === "public" && ch === currentChannel;
     if (m.private || m.channelType === "private" || typeof ch !== "string" || ch.startsWith("priv:")) return;
@@ -547,14 +745,16 @@ function connect(url) {
       renderChannels();
     }
     else if (m.type === "history") {
-      if (!active || !Array.isArray(m.messages)) return;
-      for (const msg of m.messages) {
-        if (!msg || msg.private || msg.channelType === "private" || (msg.channel !== undefined && msg.channel !== ch)) continue;
-        if (msg.fileId && msg.text === undefined) renderFile(msg); else render(msg);
-      }
+      if (active && publicReady()) receivePage(m, ch);
     }
+    else if (m.type === 'history-changed') { if (active) refreshHistory(m.recheck === true); }
     else if (m.type === "chat") {
-      if (active) render(m);
+      if (active) {
+        const origin = view;
+        localRecall(ch, m).then(recalled => {
+          if (socket === ws && origin === view && publicReady()) mergeMessage(ch, m, recalled);
+        });
+      }
       else { unreadChannels.set(ch, (unreadChannels.get(ch) || 0) + 1); persistUnread(); renderChannels(); }
     }
     else if (m.type === "recall") {
@@ -583,7 +783,7 @@ function connect(url) {
       badge.title = (m.nick || "") + " " + m.fp;
       if (m.known === false) $("#disclaimer").classList.remove("hidden");
     }
-    else if (m.type === "favorites") renderFavPanel(Array.isArray(m.list) ? m.list : []);
+    else if (m.type === "favorites") renderFavPanel(Array.isArray(m.list) ? m.list : [], m);
     else if (m.type === "nick") { applyNick(m.nick); }
     else if (m.type === "renamed") {
       if (m.clientId === myClientId) { nick = m.nick; localStorage.setItem("p2p_nick", nick); $("#myNick").textContent = nick; }
@@ -591,10 +791,16 @@ function connect(url) {
       refreshNickNames(m.clientId);
     }
     else if (m.type === "file") {
+      const upload = uploads.get(m.fileId);
+      if (upload?.socket === socket && upload.sent) upload.done = true;
       if (!active) return;
       renderFile(m);
     }
-    else if (m.type === "file_error") { toast(m.message, "error"); }
+    else if (m.type === "file_error") {
+      const upload = uploads.get(m.fileId);
+      if (upload?.socket === socket) upload.failed = true;
+      toast(m.message, "error");
+    }
     else if (m.type === "channel-delete-invite") showInvite(m);
     else if (m.type === "channel-deleted") {
       knownChannels.delete(m.channel);
@@ -607,10 +813,14 @@ function connect(url) {
     else if (m.type === "channel-delete-cancelled") {
       initiatedDeletes.delete(m.channel);
       renderChannels();
-      toast("删除频道 #" + m.channel + " 未获全员同意，已取消", "info");
+      toast("频道 #" + m.channel + " 的删除操作已取消", "info");
     }
-    else if (active && m.type === "feed-subscribed") { feedSubs.add(m.topic); renderFeedList(); toast("已订阅 #" + m.channel + " 的「" + m.topic + "」", "success"); }
-    else if (active && m.type === "feed-unsubscribed") { feedSubs.delete(m.topic); renderFeedList(); }
+    else if (m.type === 'feed-subscribed' || m.type === 'feed-unsubscribed') {
+      const request = feedRequests.get(m.id);
+      if (!request || request.channel !== ch || request.topic !== m.topic || request.kind + 'd' !== m.type) return;
+      feedRequests.delete(m.id);
+      commitFeedTopic(ch, m.topic, m.type === 'feed-subscribed');
+    }
     else if (m.type === "feed-news" || m.type === "feed-quote") {
       const topic = m.type === "feed-news" ? m.topic : String(m.ticker);
       if (active ? !feedSubs.has(topic) : !loadSavedFeedSubs()[ch]?.includes?.(topic)) return;
@@ -619,21 +829,36 @@ function connect(url) {
       else if (active) renderSysFeed(m);
     }
     else if (m.type === "ai-reply") { noteAi(m); if (active) renderAiReply(m); }
-    else if (m.type === "feed-probe-result") {
+    else if (m.type === 'denied' && m.action !== 'feed-probe') {
+      const request = feedRequests.get(m.id);
+      if (request?.channel === ch && request.kind === m.action) feedRequests.delete(m.id);
+      toast('没有权限执行此操作：' + m.action, 'error');
+    }
+    else if (m.type === "feed-probe-result" || (m.type === "denied" && m.action === "feed-probe")) {
       if (!active || !pendingProbe || m.id !== pendingProbe.id || m.channel !== pendingProbe.channel) return;
       pendingProbe = null;
       const st = $("#fcmStatus");
-      if (m.ok) st.textContent = "解析成功：共 " + m.count + " 条。示例：" + ((Array.isArray(m.titles) ? m.titles : []).join(" | ") || "（无标题）");
+      if (m.type === "denied") st.textContent = "没有权限测试新闻源";
+      else if (m.ok) st.textContent = "解析成功：共 " + m.count + " 条。示例：" + ((Array.isArray(m.titles) ? m.titles : []).join(" | ") || "（无标题）");
       else st.textContent = "解析失败：" + (m.error || "未知错误");
     }
     else if (m.type === "feed-config-ack") {
-      if (m.ok && m.reset) toast("已重置该频道新闻源为默认", "info");
-      else if (!m.ok) toast(m.error || "源配置保存失败", "error");
+      const request = feedRequests.get(m.id);
+      if (!request || request.channel !== ch || !request.kind.startsWith('channel-feeds-')) return;
+      feedRequests.delete(m.id);
+      if (!m.ok) return toast(m.error || '源配置保存失败', 'error');
+      if (!!m.reset !== (request.kind === 'channel-feeds-reset')) return;
+      commitFeedSource(ch, request.config);
     }
     else if (m.type === "version") showVersionUpdate(m);
   };
   ws.onclose = () => {
     if (socket !== ws) return;
+    if (ws._challengeTimer) { clearTimeout(ws._challengeTimer); ws._challengeTimer = null; }
+    const wait = ws._challengeWait;
+    if (wait) { try { wait(); } catch {} }
+    pendingPage = null;
+    earlier.disabled = true;
     online = false;
     $("#conn").textContent = "连接已断开，正在重连...";
     $("#conn").classList.remove("ok");
@@ -855,6 +1080,11 @@ function showInvite(inv) {
 async function switchChannel(c, type) {
   if (!/^[a-zA-Z0-9_\-\u4e00-\u9fa5]{1,32}$/.test(c)) return;
   const origin = ++view;
+  pendingPage = null;
+  oldestId = latestId = undefined;
+  initialBackfill = undefined;
+  localEarlier = [];
+  moreHistory = historyLoaded = historyDirty = false;
   switching = true;
   inFlight.clear();
   windowEnd = 0;
@@ -907,7 +1137,7 @@ async function switchChannel(c, type) {
   if (origin !== view) return;
   switching = false;
   if (publicReady()) {
-    ws.send(JSON.stringify({ type: "switch_channel", channel: c }));
+    ws.send(JSON.stringify({ type: "switch_channel", channel: c, requestId: beginPage() }));
     resubChannel(c, feedSubs);
     flushOutbox();
   }
@@ -1150,6 +1380,7 @@ const INLINE_MAX = 5 * 1024 * 1024;
 function pickAttachment(input) {
   if (!publicReady()) return;
   input.originView = view;
+  input.originSocket = ws;
   input.click();
 }
 $("#fileBtn").onclick = () => pickAttachment($("#fileInput"));
@@ -1161,9 +1392,8 @@ $("#fileInput").onchange = async (e) => {
   if (!file) return;
   if (file.size === 0) { toast("文件为空，无法发送", "error"); return; }
   if (file.size > MAX_FILE) { toast("文件超过 50MB，无法发送", "error"); return; }
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  if (origin !== view) return;
-  sendFileBytes(bytes, file.name, file.type || "application/octet-stream");
+  if (e.target.originSocket && e.target.originSocket !== ws) return toast("连接已更换，请重新发送", "error");
+  await sendFileBytes(file, file.name, file.type || "application/octet-stream");
 };
 
 const uploads = new Map();
@@ -1206,27 +1436,61 @@ function clearUpload(fileId) {
   uploads.delete(fileId);
   if (!$("#fileProgress").querySelector(".file-item")) $("#fileProgress").classList.add("hidden");
 }
-function cancelUpload(fileId) {
-  ws.send(JSON.stringify({ type: "broadcast", kind: "file-cancel", id: "c" + Date.now() + Math.random(), fileId, ts: Date.now(), ttl: 6, path: [] }));
-  clearUpload(fileId);
-}
-async function sendFileBytes(bytes, name, mime) {
+async function sendFileBytes(file, name, mime) {
   if (!publicReady()) { toast("私人频道或离线时无法发送附件", "error"); return; }
+  if (uploads.size >= 4) return toast("正在上传的文件过多，请稍后重试", "error");
   const origin = view, socket = ws;
   const fileId = (mime && mime.startsWith("image/") ? "img" : "f") + Math.random().toString(36).slice(2) + Date.now().toString(36);
-  const chunks = Math.ceil(bytes.length / CHUNK);
-  uploads.set(fileId, { cancelled: false });
+  const upload = { socket, cancelled: false };
+  uploads.set(fileId, upload);
   showUpload(fileId, name);
-  ws.send(JSON.stringify({ type: "broadcast", kind: "file-meta", id: "m" + Date.now() + Math.random(), clientId: myClientId, fileId, name, mime, size: bytes.length, chunks, srcNick: nick, channel: currentChannel, ts: Date.now(), ttl: 6, path: [] }));
-  for (let i = 0; i < chunks; i++) {
-    if (origin !== view || socket !== ws || !publicReady()) { clearUpload(fileId); return; }
-    if (uploads.get(fileId) && uploads.get(fileId).cancelled) { cancelUpload(fileId); return; }
-    const slice = bytes.subarray(i * CHUNK, Math.min((i + 1) * CHUNK, bytes.length));
-    ws.send(JSON.stringify({ type: "broadcast", kind: "file-part", id: "file:" + fileId + ":" + i, src: "self", fileId, idx: i, payload: arrayBufToBase64(slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength)), ts: Date.now(), ttl: 6, path: [] }));
-    setUploadPct(fileId, (i + 1) / chunks);
-    if ((i + 1) % 8 === 0 || i === chunks - 1) await new Promise((r) => setTimeout(r, 0));
+  try {
+    let i = -1, deadline = Date.now() + 30000;
+    const interrupted = () => origin !== view || socket !== ws || !publicReady() || Date.now() >= deadline;
+    let bytes = file;
+    if (!(file instanceof Uint8Array)) {
+      // Blob.arrayBuffer 不可中止，迟到的结果不能重新进入发送循环。
+      let timer;
+      try {
+        const buffer = await Promise.race([file.arrayBuffer(), new Promise((resolve, reject) => {
+          timer = setInterval(() => {
+            if (upload.cancelled || upload.failed) resolve(null);
+            else if (interrupted()) reject(Error());
+          }, 25);
+        })]);
+        if (buffer === null) return;
+        bytes = new Uint8Array(buffer);
+      } finally { clearInterval(timer); }
+    }
+    const chunks = Math.ceil(bytes.length / CHUNK);
+    while (!upload.failed && !upload.done) {
+      if (interrupted()) throw Error();
+      if (upload.cancelled) {
+        if (i >= 0) socket.send(JSON.stringify({ type: "broadcast", kind: "file-cancel", id: "c" + Date.now() + Math.random(), fileId, ts: Date.now(), ttl: 6, path: [] }));
+        return;
+      }
+      // 末片进入发送缓冲不代表落盘；等待原连接返回 file 或 file_error。
+      if (upload.sent || socket.bufferedAmount >= 1024 * 1024) {
+        await new Promise(r => setTimeout(r, 25));
+        continue;
+      }
+      if (i < 0) {
+        socket.send(JSON.stringify({ type: "broadcast", kind: "file-meta", id: "m" + Date.now() + Math.random(), clientId: myClientId, fileId, name, mime, size: bytes.length, chunks, srcNick: nick, channel: currentChannel, ts: Date.now(), ttl: 6, path: [] }));
+      } else {
+        const slice = bytes.subarray(i * CHUNK, (i + 1) * CHUNK);
+        socket.send(JSON.stringify({ type: "broadcast", kind: "file-part", id: "file:" + fileId + ":" + i, src: "self", fileId, idx: i, payload: arrayBufToBase64(slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength)), ts: Date.now(), ttl: 6, path: [] }));
+        setUploadPct(fileId, Math.min(0.99, (i + 1) / chunks));
+      }
+      deadline = Date.now() + 30000;
+      upload.sent = ++i === chunks;
+      if (i && i % 8 === 0) await new Promise(r => setTimeout(r, 0));
+    }
+    if (upload.done && !upload.failed) setUploadPct(fileId, 1);
+  } catch {
+    toast("文件发送中断或未收到确认，请检查后重试", "error");
+  } finally {
+    clearUpload(fileId);
   }
-  clearUpload(fileId);
 }
 
 // ArrayBuffer -> base64：分块拼接，避免大数组转字符串栈溢出
@@ -1242,14 +1506,10 @@ function arrayBufToBase64(buf) {
 
 function sendImageBlob(blob, fileName, mime) {
   if (!publicReady()) return;
-  const origin = view;
   if (!/^image\/(png|jpeg|jpg|gif|webp)$/.test(mime)) { toast("仅支持 PNG/JPEG/GIF/WebP 图片", "error"); return; }
   if (blob.size > MAX_FILE) { toast("图片超过 50MB，无法发送", "error"); return; }
   if (blob.size === 0) { toast("图片为空，无法发送", "error"); return; }
-  blob.arrayBuffer().then((ab) => {
-    if (origin !== view || blob.size === 0) return;
-    sendFileBytes(new Uint8Array(ab), fileName, mime);
-  });
+  return sendFileBytes(blob, fileName, mime);
 }
 
 function extFor(mime) {
@@ -1259,8 +1519,9 @@ function extFor(mime) {
 $("#imgBtn").onclick = () => pickAttachment($("#imgInput"));
 $("#shotBtn").onclick = () => {
   if (!publicReady()) return;
-  const origin = view;
+  const origin = view, socket = ws;
   window.initScreenshot({ onShot: blob => {
+    if (socket !== ws) return toast("连接已更换，请重新发送", "error");
     if (origin === view) sendImageBlob(blob, "chat-screenshot.png", "image/png");
   } });
 };
@@ -1268,6 +1529,7 @@ $("#imgInput").onchange = (e) => {
   const file = e.target.files[0];
   e.target.value = "";
   if (!file) return;
+  if (e.target.originSocket && e.target.originSocket !== ws) return toast("连接已更换，请重新发送", "error");
   if (e.target.originView === undefined || e.target.originView === view) sendImageBlob(file, file.name, file.type || "image/png");
 };
 
@@ -1347,10 +1609,23 @@ function guessFeedType(topic) {
 function loadSavedFeedSubs() {
   try { return JSON.parse(localStorage.getItem("p2p_feed_subs") || "{}") || {}; } catch { return {}; }
 }
-function saveFeedSubs() {
+function commitFeedTopic(channel, topic, subscribe) {
   const all = loadSavedFeedSubs();
-  all[chanKey()] = [...feedSubs];
+  const active = channel === chanKey();
+  const topics = active ? feedSubs : new Set(Array.isArray(all[channel]) ? all[channel] : []);
+  if (subscribe) {
+    if (active && !topics.has(topic)) toast('已订阅 #' + channel + ' 的「' + topic + '」', 'success');
+    topics.add(topic);
+    if (active && $('#feedTopic').value.trim() === topic) $('#feedTopic').value = '';
+  } else {
+    topics.delete(topic);
+    if (active) quoteBreathByTicker.delete(topic);
+    const rows = feedHistory.get(channel);
+    if (rows) feedHistory.set(channel, rows.filter(m => String(m.ticker || m.topic) !== topic));
+  }
+  all[channel] = [...topics];
   try { localStorage.setItem("p2p_feed_subs", JSON.stringify(all)); } catch { }
+  if (active) renderFeedList();
 }
 function restoreFeedSubsFor(ch) {
   const all = loadSavedFeedSubs();
@@ -1367,15 +1642,17 @@ function resubChannel(channel, topics) {
 }
 function feedSend(kind, topic, channel = currentChannel) {
   // 私人频道：订阅仅为本地记录，不向网络/网关发送任何帧，避免泄露
-  if (currentType === "private") return;
-  if (!ws || ws.readyState !== WebSocket.OPEN) { toast("未连接", "error"); return; }
+  if (currentType === 'private') return commitFeedTopic(chanKey(), topic, kind === 'feed-subscribe');
+  if (!publicReady()) { toast("未连接", "error"); return; }
+  const id = feedRequestId();
+  feedRequests.set(id, {kind, channel, topic});
   ws.send(JSON.stringify({
     type: "broadcast",
     kind,
     channel,
     feedType: guessFeedType(topic),
     topic,
-    id: "f" + (crypto.randomUUID ? crypto.randomUUID() : Date.now()),
+    id,
     src: myClientId,
     ts: Date.now(),
     ttl: 6,
@@ -1386,20 +1663,10 @@ $("#feedAdd").onclick = () => {
   const t = ($("#feedTopic").value || "").trim();
   if (!t) { toast("请输入订阅主题", "error"); return; }
   if (feedSubs.has(t)) { toast("已订阅该主题", "error"); return; }
-  feedSubs.add(t);
-  saveFeedSubs();
-  renderFeedList();
   feedSend("feed-subscribe", t);
-  $("#feedTopic").value = "";
 };
 $("#feedClear").onclick = () => {
   for (const t of [...feedSubs]) { feedSend("feed-unsubscribe", t); }
-  feedSubs.clear();
-  quoteBreathByTicker.clear();
-  feedHistory.delete(chanKey());
-  saveFeedSubs();
-  renderFeedList();
-  toast("已全部退订");
 };
 // ---- 频道新闻源个性化配置（URL + 解析方式 + 测试按钮；代理凭据始终走环境变量，不进消息）----
 const feedConfigModal = $("#feedConfigModal");
@@ -1423,18 +1690,21 @@ function closeFeedConfigModal() {
 }
 function feedConfigSend(type) {
   pendingProbe = null;
-  if (currentType === "private") return; // 私人频道数据源仅本机记录，不反馈网关
+  const config = type === 'channel-feeds-reset' ? null : {newsUrl: $('#fcmUrl').value.trim(), newsParser: $('#fcmParser').value};
+  if (currentType === 'private') {
+    if (type !== 'feed-probe') commitFeedSource(chanKey(), config);
+    return;
+  }
   if (!publicReady()) { toast("未连接", "error"); return; }
-  const id = "f" + (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${++localSeq}`);
+  const id = feedRequestId();
   if (type === "feed-probe") {
     pendingProbe = { id, channel: currentChannel };
     $("#fcmStatus").textContent = "测试中…";
-  }
+  } else feedRequests.set(id, {kind:type, channel:currentChannel, config});
   ws.send(JSON.stringify({
     type,
     channel: currentChannel,
-    newsUrl: $("#fcmUrl").value.trim(),
-    newsParser: $("#fcmParser").value,
+    ...config,
     id,
     ts: Date.now(),
   }));
@@ -1445,19 +1715,23 @@ $("#fcmTest").onclick = () => feedConfigSend("feed-probe");
 $("#fcmSave").onclick = () => {
   const url = $("#fcmUrl").value.trim();
   if (!url) { toast("请输入新闻源 URL", "error"); return; }
-  const cfg = { newsUrl: url, newsParser: $("#fcmParser").value };
-  localStorage.setItem("p2p_channel_feeds_" + chanKey(), JSON.stringify(cfg));
-  if (currentType !== "private") feedConfigSend("channel-feeds-set");
-  closeFeedConfigModal();
-  toast("已保存该频道新闻源配置", "info");
+  feedConfigSend('channel-feeds-set');
 };
-$("#fcmReset").onclick = () => {
-  localStorage.removeItem("p2p_channel_feeds_" + chanKey());
-  $("#fcmUrl").value = "";
-  $("#fcmParser").value = "rss";
-  if (currentType !== "private") feedConfigSend("channel-feeds-reset");
-  $("#fcmStatus").textContent = "已重置为默认（本机）";
-};
+$('#fcmReset').onclick = () => feedConfigSend('channel-feeds-reset');
+function commitFeedSource(channel, config) {
+  const key = 'p2p_channel_feeds_' + channel;
+  if (config) localStorage.setItem(key, JSON.stringify(config));
+  else localStorage.removeItem(key);
+  if (channel !== chanKey()) return;
+  if (config) {
+    closeFeedConfigModal();
+    toast('已保存该频道新闻源配置', 'info');
+  } else {
+    $('#fcmUrl').value = '';
+    $('#fcmParser').value = 'rss';
+    $('#fcmStatus').textContent = '已重置为默认';
+  }
+}
 $("#feedTopic").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); $("#feedAdd").click(); }
 });
@@ -1471,15 +1745,7 @@ function renderFeedList() {
     const x = document.createElement("button");
     x.textContent = "✕";
     x.className = "feed-del";
-    x.onclick = () => {
-      feedSend("feed-unsubscribe", t);
-      // 取消订阅即刻生效：本地移除订阅、清除该主题历史缓存与呼吸灯标记，不再展示/暂存后续行情
-      feedSubs.delete(t);
-      quoteBreathByTicker.delete(t);
-      purgeFeedTopic(t);
-      saveFeedSubs();
-      renderFeedList();
-    };
+    x.onclick = () => feedSend('feed-unsubscribe', t);
     chip.appendChild(x);
     box.appendChild(chip);
   }
@@ -1559,14 +1825,6 @@ function noteFeed(m) {
   if (arr.length > 500) arr.splice(0, arr.length - 500); // 封顶防泄漏
 }
 function clearFeedFor(ch) { feedHistory.delete(ch); }
-// 卸载订阅时，把历史中该主题的行情/资讯缓存一并清除，避免切回频道时重新显示已退订内容
-function purgeFeedTopic(topic) {
-  for (const [ch, arr] of feedHistory) {
-    if (arr.some(m => String(m.ticker || m.topic) === String(topic))) {
-      feedHistory.set(ch, arr.filter(m => String(m.ticker || m.topic) !== String(topic)));
-    }
-  }
-}
 function nextNewsColor(ch) {
   const cur = newsColor.get(ch) || 0;
   newsColor.set(ch, cur ? 0 : 1);

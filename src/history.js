@@ -4,6 +4,17 @@ import { join } from "node:path";
 import { DEFAULT_CHANNEL, normalizeChannel } from "./message.js";
 import { encrypt, decrypt } from "./crypto.js";
 
+export const MAX_RECALL_PROOFS = 8;
+export function pendingRecall(row) {
+  return row?.recalled && row.text === undefined && !row.fileId && !recallCandidates(row).some(r => r.local);
+}
+export function recallCandidates(row) {
+  return [row.rec, ...(Array.isArray(row.alternates) ? row.alternates.slice(0, MAX_RECALL_PROOFS - 1) : [])].filter(Boolean);
+}
+export function matchesAuthor(row, rec) {
+  return !!row.pub && row.pub === rec.pub && row.clientId === rec.clientId;
+}
+
 // 按频道二次加密的历史存储。
 // 数据格式 v1：{ v:1, channels: { '<general>': [msg...], '<channel>': {iv,authTag,data} | {v:1,kId,v:{iv,authTag,data}} } }
 //   - general 频道默认明文（用户要求）；若为 general 显式配了频道口令，则同样加密。
@@ -28,6 +39,7 @@ export function createHistory({ dataDir, nodeId, encryption }) {
   mkdirSync(dataDir, { recursive: true });
 
   const channels = new Map(); // channel -> Msg[]
+  const fileEpochs = new Map(); // 删除频道与失效旧文件发布标记必须共用一次快照替换。
   const persisted = new WeakSet();
   const locked = new Map();
   let snapshot = null;
@@ -111,6 +123,13 @@ export function createHistory({ dataDir, nodeId, encryption }) {
       return;
     }
     if (raw?.v !== 1 || !raw.channels || typeof raw.channels !== "object" || Array.isArray(raw.channels)) throw invalid;
+    if (raw.fileEpochs !== undefined) {
+      if (!raw.fileEpochs || typeof raw.fileEpochs !== 'object' || Array.isArray(raw.fileEpochs)) throw invalid;
+      for (const [channel, epoch] of Object.entries(raw.fileEpochs)) {
+        if (typeof epoch !== 'string' || !epoch) throw invalid;
+        fileEpochs.set(channel, epoch);
+      }
+    }
 
     for (const channel of Object.keys(raw.channels)) {
       const val = raw.channels[channel];
@@ -195,6 +214,7 @@ export function createHistory({ dataDir, nodeId, encryption }) {
       return;
     }
     const store = buildStore(channels);
+    if (fileEpochs.size) store.fileEpochs = Object.fromEntries(fileEpochs);
     const next = JSON.stringify(store);
     if (readSnapshot() !== snapshot) throw new Error(`History changed on disk: ${file}`);
     if (snapshot !== null && !locked.size) {
@@ -209,16 +229,17 @@ export function createHistory({ dataDir, nodeId, encryption }) {
     }
     plaintext.clear();
     if (Array.isArray(store.channels[DEFAULT_CHANNEL])) plaintext.add(DEFAULT_CHANNEL);
+    return true;
   }
 
-  function list(channel) {
+  function list(channel, start, end) {
     if (!channel) {
       const all = [];
       for (const arr of channels.values()) all.push(...arr);
       return all;
     }
     const norm = normalizeChannel({ channel });
-    return (channels.get(norm) || []).slice();
+    return (channels.get(norm) || []).slice(start, end);
   }
 
   function indexById(channel, id) {
@@ -227,44 +248,104 @@ export function createHistory({ dataDir, nodeId, encryption }) {
     return -1;
   }
 
+  // Apply a validated page in one snapshot. Never mutate objects in the old snapshot.
+  function merge(channel, messages, localRecall = false) {
+    const previous = channels.get(channel);
+    const rows = new Map((previous || []).map(m => [m.id, m]));
+    const changed = [];
+    for (const m of messages) {
+      if (m.channel !== channel) throw new Error('History channel mismatch');
+      const old = rows.get(m.id);
+      const orphan = old?.recalled && old.text === undefined && !old.fileId;
+      let next = m;
+      if (m.recalled) {
+        const candidates = localRecall ? [{ local: true }] : recallCandidates(m).filter(r =>
+          r.clientId && r.pub && r.sig && r.msgId === m.id && r.channel === channel && !r.local);
+        if (old && !orphan) {
+          if (old.recalled) continue;
+          const rec = candidates.find(r => localRecall || matchesAuthor(old, r));
+          if (!rec) continue;
+          next = { ...old, recalled: true, rec };
+        } else {
+          // Until the original arrives, one signer's claim cannot exclude another's.
+          const proofs = old ? recallCandidates(old) : [];
+          const before = proofs.length;
+          for (const rec of candidates) {
+            if (proofs.length >= MAX_RECALL_PROOFS) break;
+            if (!proofs.some(r => matchesAuthor(r, rec) || (localRecall && r.local))) proofs.push(rec);
+          }
+          if (proofs.length === before) continue;
+          next = { id: m.id, channel, recalled: true, rec: proofs[0] };
+          if (proofs.length > 1) next.alternates = proofs.slice(1);
+        }
+      } else if (old) {
+        if (!orphan) continue;
+        const rec = recallCandidates(old).find(r => r.local || matchesAuthor(m, r));
+        if (rec) next = { ...m, recalled: true, rec };
+      }
+      rows.set(m.id, next);
+      changed.push(next);
+    }
+    if (!changed.length) return changed;
+    channels.set(channel, [...rows.values()]);
+    try {
+      if (locked.has(channel) || !persist()) throw new Error('History persistence paused');
+    } catch (err) {
+      if (previous) channels.set(channel, previous);
+      else channels.delete(channel);
+      throw err;
+    }
+    return changed;
+  }
+
   load();
-  for (const rows of channels.values()) for (const row of rows) persisted.add(row);
+  for (const [channel, rows] of channels) for (const row of rows) {
+    // Only pre-existing local snapshots used an empty proof for orphan recalls.
+    if (row.recalled === true && row.text === undefined && !row.fileId &&
+        (row.channel ?? DEFAULT_CHANNEL) === channel && row.rec && typeof row.rec === 'object' &&
+        !Array.isArray(row.rec) && Object.keys(row.rec).length === 0) {
+      row.rec = { local: true };
+    }
+    persisted.add(row);
+  }
 
   return {
-    append(msg) {
+    append(msg, { publication = false } = {}) {
       const channel = normalizeChannel(msg);
       const arr = channels.get(channel) || [];
       const i = indexById(channel, msg.id);
       const old = arr[i];
+      if (publication && (old || locked.has(channel))) return false;
       // Only a standalone recall tombstone can be filled by a later message.
       if (old && !(old.recalled && old.text === undefined && !old.fileId)) return false;
-      if (old) arr[i] = { ...msg, recalled: true };
+      const rec = old && recallCandidates(old).find(r => r.local || matchesAuthor(msg, r));
+      if (old) arr[i] = rec ? { ...msg, recalled: true, rec } : msg;
       else arr.push(msg);
       channels.set(channel, arr);
-      try { persist(); } catch (err) {
+      try {
+        if (!persist() && publication) throw new Error('History persistence paused');
+      } catch (err) {
         if (old) arr[i] = old;
         else arr.pop();
         if (!arr.length) channels.delete(channel);
         throw err;
       }
-      return !old;
+      return !rec;
     },
     acceptChat(msg) {
       const channel = normalizeChannel(msg);
+      const previous = channels.get(channel)?.[indexById(channel, msg.id)];
       const added = this.append(msg);
       const row = added ? msg : channels.get(channel)[indexById(channel, msg.id)];
       if (['clientId', 'nick', 'text', 'ts'].some(k => row[k] !== msg[k])) return null;
-      return { added, storage: persisted.has(row) ? 'persisted' : 'memory' };
+      return { added, recalled: row.recalled, confirmed: row.recalled && pendingRecall(previous) ? row : undefined,
+        storage: persisted.has(row) ? 'persisted' : 'memory' };
     },
-    recall(msgId, channel) {
+    merge(channel, messages) { return merge(channel, messages); },
+    recall(msgId, channel, rec) {
       const norm = normalizeChannel({ channel });
-      const i = indexById(norm, msgId);
-      if (i >= 0) { channels.get(norm)[i].recalled = true; persist(); return; }
-      // 孤立 tombstone：原消息尚未收到（gossip 乱序/离线），先记标记，append 晚到时合并
-      const arr = channels.get(norm) || [];
-      arr.push({ id: msgId, channel: norm, recalled: true, rec: {} });
-      channels.set(norm, arr);
-      persist();
+      // Only the local storage API may explicitly recall without a wire proof.
+      return merge(norm, [{ id: msgId, channel: norm, recalled: true, rec }], rec === undefined).length > 0;
     },
     load() {
       const all = [];
@@ -272,22 +353,57 @@ export function createHistory({ dataDir, nodeId, encryption }) {
       return all;
     },
     list,
-    removeByFileIds(fileIdSet) {
-      if (!fileIdSet || fileIdSet.size === 0) return;
-      let changed = false;
-      for (const [channel, arr] of channels) {
-        const next = arr.filter((m) => !(m && m.fileId && fileIdSet.has(m.fileId)));
-        if (next.length !== arr.length) { channels.set(channel, next); changed = true; }
-      }
-      if (changed) persist();
+    indexById,
+    *backwards(channel, end) {
+      const rows = channels.get(channel) || [];
+      for (let i = end ?? rows.length; i > 0; i--) yield rows[i - 1];
     },
+    select(channel, ids) {
+      const found = new Map();
+      for (const row of channels.get(channel) || []) {
+        if (ids.has(row.id)) found.set(row.id, row);
+        if (found.size === ids.size) break;
+      }
+      return found;
+    },
+    removeByFileIds(fileIdSet, metadata = new Map()) {
+      if (!fileIdSet || fileIdSet.size === 0) return;
+      for (const meta of metadata.values()) {
+        if (locked.has(normalizeChannel(meta))) throw new Error('File history locked');
+      }
+      const previous = new Map();
+      for (const [channel, arr] of channels) {
+        const next = arr.filter(m => {
+          if (!m.fileId || !fileIdSet.has(m.fileId) || m.text !== undefined) return true;
+          const meta = metadata.get(m.fileId);
+          return meta && (channel !== normalizeChannel(meta) || (meta.historyId && meta.historyId !== m.id));
+        });
+        if (next.length !== arr.length) { previous.set(channel, arr); channels.set(channel, next); }
+      }
+      try {
+        if (previous.size && !persist()) throw new Error('History persistence paused');
+      } catch (err) {
+        for (const [channel, arr] of previous) channels.set(channel, arr);
+        throw err;
+      }
+    },
+    fileEpoch(channel) { return fileEpochs.get(channel); },
     removeByChannel(channel) {
       const norm = normalizeChannel({ channel });
-      let changed = false;
-      for (const ch of [...channels.keys()]) {
-        if (ch === norm) { channels.delete(ch); changed = true; }
+      if (locked.has(norm)) throw new Error('Channel history locked');
+      const previous = channels.get(norm);
+      const epoch = fileEpochs.get(norm);
+      // 即使历史尚无该频道的行，也可能有正文已保存但 append 失败的旧标记。
+      fileEpochs.set(norm, randomUUID());
+      channels.delete(norm);
+      try {
+        if (!persist()) throw new Error('History persistence paused');
+      } catch (err) {
+        if (previous) channels.set(norm, previous);
+        if (epoch) fileEpochs.set(norm, epoch);
+        else fileEpochs.delete(norm);
+        throw err;
       }
-      if (changed) persist();
     },
   };
 }

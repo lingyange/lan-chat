@@ -30,9 +30,11 @@ export function parseSeqFromId(id) {
   return m && Number.isSafeInteger(Number(m[1])) ? Number(m[1]) : null;
 }
 
+export const isValidMessageId = id => typeof id === 'string' && id.length > 0 && id.length <= 512;
+
 export function isValidChat(m) {
   if (!m || m.type !== "chat") return false;
-  if (typeof m.id !== "string" || m.id.length === 0) return false;
+  if (!isValidMessageId(m.id)) return false;
   if (typeof m.clientId !== "string" || m.clientId.length === 0) return false;
   if (typeof m.nick !== "string" || m.nick.length === 0) return false;
   if (typeof m.text !== "string" || m.text.length === 0 || m.text.length > MAX_TEXT) return false;
@@ -65,7 +67,7 @@ export function isValidVersionUpdateBroadcast(m) {
 
 export function isValidBroadcast(m) {
   if (!m || m.type !== "broadcast") return false;
-  if (typeof m.id !== "string" || m.id.length === 0) return false;
+  if (!isValidMessageId(m.id)) return false;
   if (typeof m.clientId !== "string" || m.clientId.length === 0) return false;
   if (typeof m.nick !== "string" || m.nick.length === 0) return false;
   if (typeof m.text !== "string" || m.text.length === 0 || m.text.length > MAX_TEXT) return false;
@@ -290,6 +292,8 @@ export function isValidFeedSubscribeBroadcast(m) {
 export function isValidFeedUnsubscribeBroadcast(m) {
   return isValidFeedBase(m, "feed-unsubscribe", true, true);
 }
+
+
 
 export function isValidFeedNewsBroadcast(m) {
   if (!isValidFeedBase(m, "feed-news", false, true)) return false;

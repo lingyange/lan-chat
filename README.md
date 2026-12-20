@@ -91,24 +91,42 @@ WIRE_SECRET='your-wire-secret' STORAGE_PASSPHRASE='your-storage-pass' \
 
 **启用后强制签名认证**：无论是否设置口令，浏览器到节点的连接都要求 Ed25519 签名握手（浏览器首次打开自动生成持久密钥对并存于 `localStorage`）；客户端代码由节点同源提供，重载页面即自动生效。旧版未签名客户端会被拒绝连接。
 
+### 升级与授权
+
+升级节点后请刷新所有浏览器页面。节点默认要求浏览器签署一次性挑战，首次登录后将 `clientId` 与公钥绑定在本机 `identity-bindings-<节点ID>.json`。首次登记者可能抢先绑定，这不是实名验证，也不是跨节点账号。请在可信网络中首次登录，另行核对公钥，不要分发私钥。清除浏览器站点数据或更换访问地址可能失去原身份和收藏访问权。
+
+在每个节点的配置顶层设置 `access`，修改后重启。以下空列表表示默认拒绝敏感操作：
+
+```json
+{ "access": { "admin": [], "gateway": [], "peers": [] } }
+```
+
+- `admin` 和 `gateway` 分别填写浏览器的完整 Ed25519 公钥（32 字节的标准 Base64，不是昵称或指纹）。前者允许提议和同意删除频道、设置和重置新闻源、测试解析；后者允许 AI 请求、真实源订退和向对端转发订退。两项互不包含。
+- `access.peers` 填写允许敏感广播的直接邻居节点 ID，不代替顶层 `peers` 连接配置。请双向配置邻居，双方按需授权。自动发现和多跳转发不能代替直接邻居授权；部署仍需可信节点和受保护的链路。
+- 已登录用户无需额外授权即可公开聊天、切换和创建公开频道、订阅本地模拟源。模拟新闻不授予 AI 权限。
+- 收藏按已验证公钥隔离，不在节点间同步。设置 `STORAGE_PASSPHRASE` 后才加密落盘，否则仅在内存中保留，重启即丢失。旧共享收藏不自动导入，首次加密写入前原样归档为 `favorites-<节点ID>.legacy.json`，归档仍是明文。错钥或文件损坏时锁定，不要删除原件。
+
 ### TLS 配置（浏览器↔节点 及 节点↔节点）
 
-默认浏览器↔节点是明文 `ws://`。需加密该链路时，用 `cfg.tls`（自动自签证书）或 `TLS_CERT_FILE`/`TLS_KEY_FILE`（指定证书），并在 peers 声明 `"tls": true`：
+默认浏览器↔节点是明文 `ws://`。本地 HTTPS 监听与对端加密独立配置。以下示例使用内网 CA 签发的证书，并以 `wss://` 连接指定节点：
 
 `config/nodes.json`：
 ```json
 {
   "self": { "id": "c-2999", "host": "0.0.0.0", "port": 2999 },
-  "tls": { "auto": true },
+  "tls": { "keyFile": "node.key", "certFile": "node.pem", "caFile": "ca.pem" },
   "peers": [
     { "id": "c-3001", "host": "10.43.103.174", "port": 3001, "tls": true }
   ]
 }
 ```
 
-启动后浏览器用 `https://127.0.0.1:<port>` 访问（首次访问会看到自签证书警告，需手动信任）；节点间、浏览器↔节点都自动走 `wss://`。也可用环境变量 `TLS_CERT`/`TLS_KEY`（或 `TLS_CERT_FILE`/`TLS_KEY_FILE`）指定证书，`TLS_PEERS=1` 强制所有 peer 走 TLS。**TLS 必须全网逐台启用，否则 `wss://` 连到明文端口会握手失败。**
+浏览器用 `https://<证书中的主机名或 IP>:<port>` 访问，并在浏览器侧信任签发 CA。也可用环境变量 `TLS_CERT`/`TLS_KEY` 或 `TLS_CERT_FILE`/`TLS_KEY_FILE` 指定本地证书。`TLS_PEERS=1` 强制所有出站节点连接走 TLS，对端必须启用 HTTPS。
 
-> 也支持内网节点间自签证书握手的宽松校验（与 feed 代理同策略，`rejectUnauthorized:false`）。
+- **显式启用后不回退明文**：一旦通过 `cfg.tls`（对象或 `true`）、`TLS=1` 或任一 `TLS_KEY`/`TLS_CERT`/`TLS_KEY_FILE`/`TLS_CERT_FILE` 启用 TLS，密钥/证书缺失、文件不可读、内容为空、PEM 无效或自签证书生成失败都会打印 `[tls]` 错误并以非零状态退出，不会降级为 `http/ws`。`cfg.tls` 为对象时需显式给出 `key`/`cert` 或 `keyFile`/`certFile`（或 `auto: true`）。
+- **受信 CA**：服务端与出站连接按 `TLS_CA_FILE`、`cfg.tls.caFile`、`cfg.tls.ca`（内联 PEM）的顺序选用第一项。文件只放完整的 PEM 证书，允许多张。即使只有出站连接启用 TLS，文件不可读、为空或任一证书损坏都会在启动时报错，不尝试低优先级来源。
+- **严格校验**：`wss://` 始终验证信任链和主机名。信任自签证书或内网 CA 不会跳过地址校验。对端证书的 SAN 必须匹配 `peer.host`，例如 IP 地址用 `IP:10.43.103.174`，域名用 `DNS:chat.lan`。自动自签证书不含这些 SAN，跨节点部署请换用匹配实际地址的证书。握手失败只限频告警并重试，不回退 `ws://`。`feed.proxy` 的代理 TLS 设置不受影响。
+- **自动生成**：`cfg.tls: true` 或 `TLS=1` 时使用 `dataDir/tls-key.pem`、`dataDir/tls-cert.pem`；两文件都已存在则读取（读取失败报错），只有一个存在则报错且不覆盖，二者都不存在才调用 `openssl` 生成并持久化。
 
 ## 频道订阅（新闻 / 股票行情）操作建议
 
@@ -292,7 +310,7 @@ chmod +x make-share.command   # 首次可能需要
 - **节点间转发链路**：对等帧（chat/presence/count/file 系列/引用/订阅等）在 `sendDirectPeer` 走对称加密（`aes-256-gcm`）。**默认密钥由环境变量 `WIRE_SECRET` 经 `deriveWireKey`（PBKDF2-SHA256）派生**，不再依赖提交在 git 里的 `crypto.key`（后者仅作向后兼容回退并打印告警）。且每个 frame 的 AAD 绑定接收方节点 id（`WIRE_AAD:<receiverId>`），同网内其他节点即便窃听到也无法解密、也无法重放到别的节点。
 - **`WIRE_SECRET` 是预共享对称密钥**，绑定信任边界：知道 key 即视为被授权的部署节点。它同时提供**机密性**与（AEAD 认证的）**完整性**——能构造被接受帧的，只有持有 key 的对等方。
 - **身份系统（`identity`）独立于此**：节点/浏览器用 ed25519 类公私钥做身份指纹（`ident` 帧携带 `pub/fp/sig`，`identity.verify(pub, msg, sig)` 校验），用于**身份展示/去重**（在线昵称、🆔 徽章）。
-- **浏览器端点逐消息签名**：浏览器持**持久化 Ed25519 私钥**（存在 `localStorage`），`hello` 用其对 `clientId|nick|pub` 签名绑定会话，`chat/recall/rename` 亦由该私钥签名并在节点校验（要求 `m.pub === ws._pub` 且 `clientId` 等于 hello 时声明的 `_claimedId`）。因此无法用他人 `clientId` 冒名——攻击者没有对方私钥就签不出有效帧。
+- **浏览器端点逐消息签名**：浏览器持久化 Ed25519 私钥，登录时签署 `hello|clientId|nick|pub|challenge`。节点验证登录挑战和本机首次绑定，并校验 `chat/recall/rename` 的签名及会话身份。
 
 **C1 — 逐消息认证的架构决策**
 
@@ -306,8 +324,8 @@ chmod +x make-share.command   # 首次可能需要
 
 **C3 — 浏览器端点加固的现状与选项**
 
-- **浏览器端（`ws://` 或 `wss://`）到节点的通道**：靠近端点链路本身默认不加 `WIRE_SECRET` 帧加密，但**入站已做 Ed25519 签名认证**实名绑定浏览器身份，且可用 TLS（`cfg.tls` 或 `TLS_CERT_FILE`/`TLS_KEY_FILE`/`TLS_CERT`/`TLS_KEY`）对链路加密。真正防窃听的是 TLS。
-- **可选 TLS 加固**：`cfg.tls` 或环境变量 `TLS_CERT_FILE`/`TLS_KEY_FILE`（或 `TLS_CERT`/`TLS_KEY`）启用 `https/wss`；`cfg.tls=true` 且未给证书时自动生成自签证书（`data/tls-*.pem`）。启用后浏览器用 `https://` / `wss://` 连接，浏览器↔节点链路即被 TLS 加密。
+- **浏览器到节点的通道**：默认不加 `WIRE_SECRET` 帧加密。签名验证浏览器是否持有相应私钥，不提供保密性；防止链路窃听需要 TLS。
+- **可选 TLS 加固**：`cfg.tls` 或环境变量 `TLS_CERT_FILE`/`TLS_KEY_FILE`（或 `TLS_CERT`/`TLS_KEY`）启用 `https/wss`；`cfg.tls=true` 且未给证书时自动生成自签证书（`data/tls-*.pem`）。启用后浏览器用 `https://` / `wss://` 连接，浏览器↔节点链路即被 TLS 加密。配置错误时拒绝启动、不回退明文；节点间默认严格校验对端证书，自签需通过 `TLS_CA_FILE` 或 `cfg.tls.caFile` 信任 CA。
 - **不足与建议**：仅使用自签证书时，依赖你在浏览器侧手动信任该证书/指纹，属带外信任扩展。若部署在不可信网段，应显式启用 `cfg.tls` 并分发证书指纹。
 
 ## 本地静态加密（防偷窥）

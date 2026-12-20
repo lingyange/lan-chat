@@ -42,6 +42,44 @@ test("缺片时 pollMissing 回调 missing，且不去重自已已有", () => {
   assert.deepEqual(missing[0].missing, [1, 2]);
 });
 
+test('continuous progress defers missing requests until the first idle interval', () => {
+  const requests = [];
+  const d = createFileDispatcher({ missingCb: e => requests.push(e.missing) });
+  d.meta(metaOf({ chunks: 8 }));
+  for (let i = 0; i < 7; i++) {
+    d.part('', 'f1', i, 'YQ==');
+    d.pollMissing();
+  }
+  assert.equal(requests.length, 0);
+  d.pollMissing();
+  d.pollMissing();
+  assert.deepEqual(requests, [[7]]);
+});
+
+test('slow progress renews missing requests only for new valid parts', () => {
+  const requests = [], failed = [], ready = [];
+  const d = createFileDispatcher({ missingCb: e => requests.push(e.missing), failCb: e => failed.push(e), readyCb: (_, b) => ready.push(b.toString()) });
+  d.meta(metaOf());
+  for (let i = 0; i < 3; i++) {
+    for (let n = 0; n < 3; n++) d.pollMissing();
+    d.part('', 'f1', i, 'YQ==');
+  }
+  assert.deepEqual(failed, []);
+  assert.deepEqual(ready, ['aaa']);
+  assert.deepEqual(requests, [[0, 1, 2], [1, 2], [2]]);
+  d.meta(metaOf());
+  d.part('', 'f1', 0, 'YQ==');
+  for (let n = 0; n < 4; n++) {
+    d.part('', 'f1', 0, 'YQ==');
+    d.part('', 'f1', 10 + n, 'YQ==');
+    d.part('', 'f1', 1, '!!!');
+    d.part('', 'f1', 1, 'Y!Q==');
+    d.pollMissing();
+  }
+  assert.deepEqual(requests.at(-1), [1, 2]);
+  assert.equal(failed.length, 1);
+});
+
 test("重试超过 3 次触发 failCb", () => {
   const fails = [];
   const d = createFileDispatcher({ missingCb: () => {}, failCb: (e) => fails.push(e) });

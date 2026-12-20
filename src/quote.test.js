@@ -22,12 +22,17 @@ test('signed browser quotes: only bounded chat/news fields enter history', async
   const ws = new WebSocket(`ws://${host}:${port}`);
   t.after(() => ws.close());
   const signal = AbortSignal.timeout(5000);
+  const challenge = new Promise(resolve => {
+    const h = e => { const m = JSON.parse(e.data); if (m.type === 'challenge') { ws.removeEventListener('message', h); resolve(m.challenge); } };
+    ws.addEventListener('message', h);
+  });
   await once(ws, 'open', { signal });
   const { pubB64: pub, sign } = createIdentity({ dataDir: root, nodeId: 'browser' });
   const user = { clientId: 'test', nick: 'alice', pub };
   const messages = on(ws, 'message', { signal });
   t.after(() => messages.return());
-  ws.send(JSON.stringify({ ...user, type: 'hello', sig: sign(`hello|test|alice|${pub}`) }));
+  const ch = await challenge;
+  ws.send(JSON.stringify({ ...user, type: 'hello', challenge: ch, sig: sign(`hello|test|alice|${pub}|${ch}`) }));
   const chat = { kind: 'chat', id: 'source', nick: 'bob', text: 'hello', ts: Date.now() };
   const news = { kind: 'news', id: '', nick: 'sys', text: 'title', link: 'https://example.org/article' };
   const cases = [

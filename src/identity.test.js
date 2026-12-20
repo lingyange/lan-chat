@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import fs, { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createIdentity } from "./identity.js";
@@ -9,6 +10,28 @@ function tmpData() {
   const d = mkdtempSync(join(tmpdir(), "ident-"));
   return d;
 }
+
+for (const fault of ['json', 'fields', 'pair', 'encoding', 'read', 'race']) test(`identity preserves original on ${fault}`, t => {
+  const dataDir = tmpData();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const opts = { dataDir, nodeId: 'a' };
+  createIdentity(opts);
+  const file = join(dataDir, 'keys', 'a.json');
+  const raw = JSON.parse(readFileSync(file));
+  if (fault === 'fields') delete raw.privkey;
+  if (fault === 'pair') raw.pubkey = createIdentity({ dataDir, nodeId: 'b' }).pubB64;
+  if (fault === 'encoding') raw.privkey += '!';
+  const before = fault === 'json' ? '{' : JSON.stringify(raw);
+  writeFileSync(file, before);
+  const read = fs.readFileSync;
+  if (fault === 'read' || fault === 'race') {
+    const mock = t.mock.method(fs, 'readFileSync', () => { throw Object.assign(Error('read'), {code: fault === 'read' ? 'EIO' : 'ENOENT'}); });
+    syncBuiltinESMExports();
+    t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  }
+  assert.throws(() => createIdentity(opts));
+  assert.ok(read(file, 'utf8') === before);
+});
 
 test("同 nodeId 两次创建复用同一密钥对，指纹不变", () => {
   const d = tmpData();

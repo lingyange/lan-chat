@@ -119,8 +119,12 @@ async function openPage({ call, frames, received }, { id, port }, browserContext
     return result.value;
   }
   const wait = expr => until(id + ': ' + expr, () => evaluate(expr));
-  await wait('document.querySelector("#modalOk")?.getClientRects().length');
-  await evaluate(`document.querySelector('#modalInput').value='${id}'; document.querySelector('#modalOk').click()`);
+  // The button can have layout before the stylesheet and client script load.
+  await wait(`document.querySelector('#modalOverlay:not(.hidden) #modalTitle')?.textContent === '设置昵称' &&
+    typeof document.querySelector('#modalOk')?.onclick === 'function' && document.querySelector('#modalOk').getClientRects().length`);
+  assert(await evaluate(`document.querySelector('#modalInput').value=${JSON.stringify(id)};
+    document.querySelector('#modalOk').click(); document.querySelector('#modalOverlay').classList.contains('hidden')`),
+    `${id}: nickname confirmation was not handled`);
   const rows = () => evaluate(`[...document.querySelectorAll('#messages .msg[data-id]')].map(el => ({
     id: el.dataset.id, text: el.querySelector('.content > span:not(.quote)')?.textContent,
     quote: el.querySelector('.quote-body')?.textContent, author: el.querySelector('.quote-head')?.textContent,
@@ -152,7 +156,7 @@ function checkSignature(m, hello) {
   assert.equal(m.pub, hello.pub);
   assert.equal(m.clientId, hello.clientId);
   const fields = {
-    hello: [m.clientId, m.nick, m.pub],
+    hello: m.challenge ? [m.clientId, m.nick, m.pub, m.challenge] : [m.clientId, m.nick, m.pub],
     chat: [m.channel, m.clientId, m.nick, m.text, m.ts, m.id],
     recall: [m.channel, m.clientId, m.msgId, m.ts],
   };
@@ -479,6 +483,82 @@ async function run(files = false, mode) {
     assert.equal(recalled.quote, undefined);
     assert.equal(recalled.text, '此消息已撤回');
     console.log('PASS isolated history + fresh DOM after second restart');
+    const seeds = [];
+    const sender = fresh.frames().find(m => m.type === 'hello').clientId;
+    const seedIds = () => new Map(fresh.frames().filter(m => m.type === 'chat' && m.channel === 'general' && m.clientId === sender)
+      .map(m => [m.text, m.id]));
+    const persisted = () => fresh.received().filter(m => m.type === 'chat-ack' && m.channel === 'general' &&
+      m.clientId === sender && m.storage === 'persisted').map(m => m.id);
+    for (let i = 0; i < 51; i++) {
+      if (i === 50) {
+        // A retry earns another ACK, but cannot stand in for the final seed.
+        const { session, ...retry } = fresh.frames().find(m => m.type === 'chat' && m.text === 'page-49');
+        const count = persisted().filter(id => id === retry.id).length;
+        await fresh.evaluate(`ws.send(JSON.stringify(${JSON.stringify(retry)}))`);
+        await until('duplicate seed ACK', () => persisted().filter(id => id === retry.id).length > count);
+      }
+      seeds.push(`page-${i}`);
+      await fresh.send(seeds[i]);
+      if (i % 10 === 9 || i === 50) await until(`persisted seeds through page-${i}`, async () => {
+        const sent = seedIds(), acked = new Set(persisted());
+        return seeds.every(text => sent.has(text) && acked.has(sent.get(text))) && !(await fresh.outbox()).length;
+      });
+    }
+    assert.equal(new Set(persisted()).size, 51, 'distinct persisted seeds before reader joins');
+    const reader = await openPage(cdp, { ...peers[0], id: 'reader' },
+      (await cdp.call('Target.createBrowserContext')).browserContextId);
+    await until('reader login', () => reader.frames().some(m => m.type === 'hello' && m.nick === 'reader'));
+    await until('reader history', () => reader.received().some(m => m.type === 'history'));
+    const expected = [...seedIds().values()].slice(-50);
+    assert.deepEqual(reader.received().find(m => m.type === 'history').messages.map(m => m.id), expected);
+    await reader.wait(`document.querySelectorAll('#messages .msg').length === 50`);
+    assert(!reader.received().some(m => m.type === 'chat'), 'no seed should arrive live');
+    const firstPage = await reader.rows();
+    assert.deepEqual(firstPage.map(m => m.id), expected);
+    assert.equal(firstPage[0].text, 'page-1');
+    console.log('PASS duplicate ACK + 51 persisted seeds + exact first page');
+    assert(await reader.evaluate(`!!document.querySelector('#loadEarlier')`), 'earlier page button');
+    const top = await reader.evaluate(`{
+      const box = document.querySelector('#messages');
+      box.scrollTop = 0;
+      window.anchor = box.querySelector('.msg');
+      const y = anchor.getBoundingClientRect().top;
+      document.querySelector('#loadEarlier').click();
+      y;
+    }`);
+    await reader.wait(`document.querySelectorAll('#messages .msg').length === 55`);
+    assert(Math.abs(await reader.evaluate('anchor.getBoundingClientRect().top') - top) <= 1);
+    assert.equal(await reader.evaluate(`!!document.querySelector('#loadEarlier')`), false);
+    await fresh.send('live-after-page');
+    await reader.wait(`document.querySelectorAll('#messages .msg').length === 56`);
+    const merged = await reader.rows();
+    assert.equal(new Set(merged.map(m => m.id)).size, 56);
+    assert(merged.find(m => m.id === removed).recalled);
+    assert.equal(merged.at(-1).text, 'live-after-page');
+    console.log('PASS earlier page + stable scroll + live merge');
+    await reader.evaluate('ws.close()');
+    await until('history reconnect', () => reader.received().filter(m => m.type === 'history').length >= 4);
+    await reader.wait(`document.querySelector('#loadEarlier') === null && document.querySelector('#conn.ok') !== null`);
+    assert.deepEqual((await reader.rows()).map(m => m.id), merged.map(m => m.id));
+    await reader.evaluate(`document.querySelector('#channelList .pick.active').click()`);
+    await reader.wait(`document.querySelector('#loadEarlier') && document.querySelectorAll('#messages .msg').length === 50`);
+    assert.equal((await reader.rows())[0].text, 'page-2');
+    console.log('PASS reconnect keeps pages + cached channel opens bounded');
+    // Same signed claimant, two future messages: only one will belong to it.
+    for (const id of ['wrong-author','matching-author']) {
+      assert(await reader.evaluate(`sendSigned({type:'recall',msgId:'${id}',channel:'general',clientId:myClientId,ts:Date.now()})`));
+    }
+    await reader.evaluate(`document.querySelector('#channelList .pick.active').click()`);
+    await reader.wait(`document.querySelector('#loadEarlier') && document.querySelectorAll('#messages .msg').length === 50`);
+    assert(!reader.received().some(m => m.type === 'recall' && m.msgId.endsWith('-author')));
+    for (const [page,id] of [[fresh,'wrong-author'],[reader,'matching-author']]) {
+      assert(await page.evaluate(`sendSigned({type:'chat',id:'${id}',text:'${id}',nick,channel:'general',clientId:myClientId,ts:Date.now()})`));
+    }
+    await reader.wait(`store.getMessage('general','wrong-author').then(m => m?.text === 'wrong-author' && !m.recalled)`);
+    await reader.wait(`store.getMessage('general','matching-author').then(m => m?.recalled === true)`);
+    await reader.wait(`findMsgEl('wrong-author')?.querySelector('.chat-text')?.textContent === 'wrong-author'`);
+    assert(!reader.received().some(m => m.type === 'chat' && m.id === 'matching-author'));
+    console.log('PASS orphan handoff + confirmed recall in IndexedDB');
   } catch (error) {
     if (!interrupted) throw error;
     console.error('Interrupted:', interrupted);
