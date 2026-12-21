@@ -3,7 +3,8 @@ import { execFileSync, fork, spawn } from 'node:child_process';
 import { randomBytes, verify } from 'node:crypto';
 import dgram from 'node:dgram';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { benchmark, graphs } from './topology.mjs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,6 +22,18 @@ if (import.meta.main && process.send) {
   process.on('disconnect', () => process.exit());
   const { startNode } = await import('../src/node.js');
   const [cfg] = await once(process, 'message');
+  if (cfg.topology) {
+    const connect = net.Socket.prototype.connect;
+    net.Socket.prototype.connect = function (...args) {
+      this.once('connect', () => {
+        assert.equal(this.remoteAddress, host);
+        const port = this.remotePort;
+        process.send({ port, up: true });
+        this.once('close', () => process.connected && process.send({ port, up: false }));
+      });
+      return connect.apply(this, args);
+    };
+  }
   const node = await startNode({ cfg, listenHost: host, discoveryEnabled: false,
     dataDir: cfg.self.id, shareDir: cfg.self.id + '-share', publicDir: join(import.meta.dirname, '../public') });
   process.once('SIGTERM', () => {
@@ -33,16 +46,30 @@ if (import.meta.main && process.send) {
   if (!args.length) {
     await run();
     await run(true);
+  } else if (args.length === 1 && args[0] === '--topology') {
+    for (const name of Object.keys(graphs)) {
+      const cleanup = { forced: 0 };
+      try {
+        const result = await run(false, undefined, name, cleanup);
+        assert(result && !process.exitCode, 'interrupted');
+        console.log(JSON.stringify({ ...result, cleanup }));
+      } catch (error) {
+        console.error(JSON.stringify({ topology: name, failed: true, cleanup,
+          location: error.stack?.split('\n').find(line => line.includes(' at ') && line.includes('/scripts/'))?.trim() }));
+        process.exitCode ||= 1;
+        break;
+      }
+    }
   } else {
     assert(args[0] === '--soak' && (args.length === 1 || (args.length === 2 && args[1] === '--short')),
-      'usage: browser-chat.mjs [--soak [--short]]');
+      'usage: browser-chat.mjs [--topology | --soak [--short]]');
     const mode = args.length === 2 ? 'short' : '24h';
     await run(false, mode);
     if (!process.exitCode) console.log('PASS soak ' + mode);
   }
 }
 
-export function devtools(chrome, frameLimit = Infinity) {
+export function devtools(chrome, frameLimit = Infinity, timestamp = false) {
   const pending = new Map();
   let failure, monitoring = false;
   const disruptions = new Set(['Network.webSocketClosed', 'Network.webSocketFrameError',
@@ -70,6 +97,7 @@ export function devtools(chrome, frameLimit = Infinity) {
           const list = msg.method.endsWith('Sent') ? frames : received;
           assert(list.length < frameLimit, 'CDP frame limit exceeded');
           const frame = JSON.parse(payloadData);
+          if (timestamp && list === received) frame.at = performance.now();
           if (monitoring && frame.type === 'hello') throw Error('soak unexpected hello');
           list.push({ ...frame, session: msg.sessionId });
         }
@@ -130,7 +158,7 @@ async function openPage({ call, frames, received }, { id, port }, browserContext
     quote: el.querySelector('.quote-body')?.textContent, author: el.querySelector('.quote-head')?.textContent,
     target: el.querySelector('.quote')?.dataset.quoteId, state: el.querySelector('.state')?.textContent,
     recalled: !!el.querySelector('.recalled') }))`);
-  return { id, rows, wait, evaluate, close: () => call('Target.closeTarget', { targetId }), frames: () => frames.filter(f => f.session === sessionId),
+  return { id, rows, wait, evaluate, cmd, close: () => call('Target.closeTarget', { targetId }), frames: () => frames.filter(f => f.session === sessionId),
     received: () => received.filter(f => f.session === sessionId),
     outbox: () => evaluate(`new Promise((resolve, reject) => {
       const open = indexedDB.open('lan-p2p-chat');
@@ -150,6 +178,96 @@ async function openPage({ call, frames, received }, { id, port }, browserContext
       if (!btn.getClientRects().length) throw Error('hidden ${action}');
       btn.click();
     }`) };
+}
+
+async function checkLayout({ cmd, evaluate }) {
+  try {
+    for (const [width, height] of [[1280, 800], [375, 667], [320, 568]]) {
+      const mobile = width < 768;
+      await cmd('Emulation.setDeviceMetricsOverride', { width, height, mobile, deviceScaleFactor: 1 });
+      await evaluate(`(() => {
+        const get = id => document.getElementById(id);
+        const check = (ok, label) => { if (!ok) throw Error('${width}px: ' + label); };
+        const visible = el => {
+          const r = el.getBoundingClientRect();
+          check(r.width && r.height && r.top >= 0 && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&
+            el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)), el.id || el.textContent);
+        };
+        const list = get('channelList');
+        const bar = get('channelBar').getBoundingClientRect();
+        const chat = get('messages').getBoundingClientRect();
+        check(innerWidth === ${width} && document.documentElement.scrollWidth <= innerWidth, 'viewport overflow');
+        for (const id of ['input', 'send', 'channelNew', 'myNick', 'conn', 'online']) visible(get(id));
+        visible(list.querySelector('.pick.active'));
+        for (const id of ['favToggle', 'emojiBtn', 'fileBtn', 'imgBtn', 'shotBtn', 'colorBtn']) {
+          visible(get(id));
+          check(get(id).getAttribute('aria-label')?.trim(), id + ' accessible label');
+        }
+        const sample = document.querySelector('#messages .chat-text').closest('.msg').cloneNode(true);
+        sample.removeAttribute('data-id');
+        const text = sample.querySelector('.chat-text');
+        get('messages').append(sample);
+        try {
+          text.textContent = 'one';
+          const line = text.offsetHeight;
+          text.textContent = 'one\\ntwo';
+          check(text.offsetHeight > line, 'message line breaks');
+          text.textContent = 'x'.repeat(180);
+          check(get('messages').scrollWidth <= get('messages').clientWidth, 'long message overflow');
+        } finally { sample.remove(); }
+        if (${mobile}) {
+          check(bar.bottom <= chat.top, 'channel strip');
+          const row = list.querySelector('.pick.active').closest('.chanrow').cloneNode(true);
+          const pick = row.querySelector('.pick');
+          pick.className = 'pick';
+          pick.textContent = 'project';
+          const del = document.createElement('button');
+          del.className = 'delchan';
+          del.textContent = '✕';
+          del.title = '删除频道 ' + pick.textContent;
+          const badge = document.createElement('span');
+          badge.className = 'chan-unread';
+          badge.textContent = '99+';
+          row.replaceChildren(pick, del, badge);
+          const rows = [...Array.from({ length: 5 }, () => row.cloneNode(true)), row];
+          list.append(...rows);
+          try {
+            list.scrollLeft = list.scrollWidth;
+            check(list.scrollLeft > 0 && rows[0].offsetTop === rows.at(-1).offsetTop, 'horizontal channels');
+            visible(pick);
+            const range = document.createRange();
+            range.selectNodeContents(pick);
+            const gap = el => {
+              const text = range.getBoundingClientRect();
+              const rect = el.getBoundingClientRect();
+              check(text.width && rect.width, el.className + ' missing bounds');
+              return rect.left - text.right;
+            };
+            check(getComputedStyle(badge).visibility === 'visible', 'unread badge hidden');
+            const unreadGap = gap(badge);
+            pick.focus({ preventScroll: true });
+            visible(del);
+            const deleteGap = gap(del);
+            check(unreadGap >= 0 && deleteGap >= 0, 'channel text gap: unread ' + unreadGap + ', delete ' + deleteGap);
+          } finally { rows.forEach(row => row.remove()); list.scrollLeft = 0; }
+        } else check(bar.right <= chat.left && bar.height >= chat.height, 'channel sidebar');
+        for (const [button, panel] of [['emojiBtn', 'emojiPanel'], ['favToggle', 'favPanel'], ['colorBtn', 'colorPanel']]) {
+          get(button).click();
+          visible(get(panel));
+          if (panel === 'emojiPanel') visible(get('emojiTabCustom'));
+          if (panel === 'colorPanel') visible(get('bgClearBtn'));
+          check(document.documentElement.scrollWidth <= innerWidth, panel + ' overflow');
+          get(button).click();
+          check(!get(panel).getClientRects().length, panel + ' did not close');
+          visible(get('input'));
+          visible(get('send'));
+        }
+      })()`);
+      console.log('PASS layout', width, height);
+    }
+  } finally {
+    await cmd('Emulation.clearDeviceMetricsOverride');
+  }
 }
 
 function checkSignature(m, hello) {
@@ -293,22 +411,37 @@ async function soak(mode, pages, nodes, chrome, cdp) {
   }
 }
 
-async function run(files = false, mode) {
+async function run(files = false, mode, topology, cleanup) {
   const root = await mkdtemp(join(tmpdir(), 'lan-ui-'));
   const children = new Set();
   const env = { HOME: root, TMPDIR: root, PATH: '/usr/bin:/bin' };
   const nodeEnv = { ...env, WIRE_SECRET: randomBytes(32).toString('hex'), STORAGE_PASSPHRASE: randomBytes(32).toString('hex') };
   const peers = [];
+  const graph = graphs[topology];
+  const tracked = [];
   function track(child) {
+    if (graph) tracked.push(child);
     children.add(child);
     child.once('close', () => children.delete(child));
     return child;
   }
   async function start(self, neighbors = peers.filter(p => p !== self)) {
     if (interrupted) throw Error(interrupted);
-    const child = track(fork(import.meta.filename, [], { cwd: root, env: nodeEnv, execArgv: [] }));
-    child.send({ self, peers: neighbors });
-    const [ready] = await Promise.race(['message', 'exit'].map(e => once(child, e, { signal: AbortSignal.timeout(10000) })));
+    const child = track(fork(import.meta.filename, [], { cwd: root, env: nodeEnv, execArgv: [],
+      stdio: graph ? ['ignore', 'ignore', 'ignore', 'ipc'] : undefined }));
+    if (graph) {
+      const ports = new Set();
+      let changed = false;
+      child.on('message', msg => {
+        if (msg === 'ready') return child.emit('nodeReady', msg);
+        if (!msg.up || ports.has(msg.port)) changed = true;
+        ports.add(msg.port);
+      });
+      child.neighborsReady = () => !changed && ports.size === graph[self.id].length &&
+        graph[self.id].every(id => ports.has(peers.find(p => p.id === id).port));
+    }
+    child.send({ self, peers: neighbors, topology });
+    const [ready] = await Promise.race([graph ? 'nodeReady' : 'message', 'exit'].map(e => once(child, e, { signal: AbortSignal.timeout(10000) })));
     assert.equal(ready, 'ready', self.id);
     return child;
   }
@@ -317,7 +450,10 @@ async function run(files = false, mode) {
   function shutdown(signal = 'SIGTERM') {
     for (const child of children) {
       if (!running(child) || (signal === 'SIGTERM' && child.killed)) continue;
-      if (signal === 'SIGKILL') console.error('cleanup SIGKILL', child.pid);
+      if (signal === 'SIGKILL') {
+        if (graph) cleanup.forced++;
+        else console.error('cleanup SIGKILL', child.pid);
+      }
       child.kill(signal);
     }
   }
@@ -329,16 +465,18 @@ async function run(files = false, mode) {
   process.on('SIGTERM', interrupt);
   process.on('SIGINT', interrupt);
   try {
-    for (const id of ['alice', 'bob', 'cara']) {
+    const nodeIds = graph ? Object.keys(graph) : ['alice', 'bob', 'cara'];
+    for (const id of nodeIds) {
       const socket = net.createServer().listen(0, host);
       await once(socket, 'listening');
       const port = socket.address().port;
       await new Promise(resolve => socket.close(resolve));
       if (!peers.some(p => p.port === port)) peers.push({ id, host, port });
     }
-    assert.equal(peers.length, 3);
+    assert.equal(peers.length, nodeIds.length);
     const nodes = [];
-    for (const peer of peers) nodes.push(await start(peer));
+    for (const peer of peers) nodes.push(await start(peer, graph && peers.filter(p => graph[peer.id].includes(p.id))));
+    if (graph) await until('neighbor sets', () => nodes.every(n => n.neighborsReady()));
     if (interrupted) throw Error(interrupted);
     chrome = track(spawn(process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [
       '--headless', '--remote-debugging-pipe', `--user-data-dir=${root}/chrome`, '--no-first-run',
@@ -347,7 +485,7 @@ async function run(files = false, mode) {
       '--disable-background-timer-throttling', '--disable-renderer-backgrounding', 'about:blank',
     ], { cwd: root, env, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] }));
     await once(chrome, 'spawn');
-    const cdp = devtools(chrome, mode ? 4096 : Infinity);
+    const cdp = devtools(chrome, mode || graph ? 4096 : Infinity, !!graph);
     const pages = [];
     const targets = [...peers];
     if (files) {
@@ -357,6 +495,7 @@ async function run(files = false, mode) {
       targets[0] = { ...peers[0], port: link.server.address().port };
     }
     for (const peer of targets) pages.push(await openPage(cdp, peer));
+    if (graph) return await benchmark(topology, pages, nodes, chrome, cdp);
     const [a, b, c] = pages;
     const everyone = fn => Promise.all(pages.map(fn));
     const delivered = text => everyone(p => until(`${p.id}: ${text}`, async () => (await p.rows()).some(r => r.text === text)));
@@ -369,6 +508,7 @@ async function run(files = false, mode) {
     await delivered('first');
     await until('first ACK', async () => !(await a.outbox()).length);
     console.log('PASS online');
+    if (!files) await checkLayout(a);
     if (files) {
       const hellos = () => a.frames().filter(m => m.type === 'hello').length;
       const before = hellos();
@@ -559,6 +699,36 @@ async function run(files = false, mode) {
     await reader.wait(`findMsgEl('wrong-author')?.querySelector('.chat-text')?.textContent === 'wrong-author'`);
     assert(!reader.received().some(m => m.type === 'chat' && m.id === 'matching-author'));
     console.log('PASS orphan handoff + confirmed recall in IndexedDB');
+    assert.equal(await reader.evaluate('chanKey()'), 'general');
+    const switches = () => reader.frames().filter(m => m.type === 'switch_channel');
+    const before = switches().length;
+    await reader.evaluate(`switchChannel('123', 'private')`);
+    assert(await reader.evaluate(`chanKey() === 'priv:123' && !switching`));
+    const privateView = await reader.evaluate('view');
+    await reader.evaluate(`switchChannel(123, 'public')`);
+    assert.equal(await reader.evaluate('chanKey()'), 'priv:123', 'numeric 123 must not change channel');
+    assert.equal(await reader.evaluate('view'), privateView);
+    assert.equal(switches().length, before);
+    assert(await reader.evaluate(`Object.isFrozen(LanChatProtocol) && LanChatProtocol.DEFAULT_CHANNEL === 'general' &&
+      LanChatProtocol.CHANNEL_RE instanceof RegExp && LanChatProtocol.isValidChannel === isValidChannel`));
+    async function checkSwitch(count) {
+      await until('public switch', () => switches().length >= count);
+      const { channel, requestId } = switches()[count - 1];
+      assert.equal(channel, '123');
+      assert(Number.isSafeInteger(requestId));
+      await until('public history', () => reader.received().some(m =>
+        m.type === 'history' && m.channel === channel && m.requestId === requestId));
+      assert.equal(switches().length, count);
+      assert(await reader.evaluate(`chanKey() === '123' && publicReady()`));
+    }
+    await reader.evaluate(`switchChannel('123', 'public')`);
+    await checkSwitch(before + 1);
+    const reconnectStart = reader.frames().length;
+    await reader.evaluate('ws.close()');
+    await checkSwitch(before + 2);
+    assert.deepEqual(reader.frames().slice(reconnectStart).filter(m => ['hello', 'switch_channel'].includes(m.type))
+      .map(m => m.type), ['hello', 'switch_channel']);
+    console.log('PASS shared channel validation + private isolation + public reconnect');
   } catch (error) {
     if (!interrupted) throw error;
     console.error('Interrupted:', interrupted);
@@ -566,7 +736,8 @@ async function run(files = false, mode) {
     link?.close();
     for (const signal of ['SIGTERM', 'SIGKILL']) {
       shutdown(signal);
-      const deadline = performance.now() + 3000;
+      // Chrome can still be flushing its temporary profile after the nodes exit.
+      const deadline = performance.now() + (signal === 'SIGTERM' ? 10000 : 3000);
       while (children.size && performance.now() < deadline) await delay(50);
       if (!children.size) break;
     }
@@ -580,6 +751,13 @@ async function run(files = false, mode) {
     process.off('SIGTERM', interrupt);
     process.off('SIGINT', interrupt);
     assert.equal(timedOut.length, 0, 'cleanup timeout awaiting child close');
-    console.log('PASS cleanup');
+    if (graph) {
+      await assert.rejects(stat(root), { code: 'ENOENT' });
+      cleanup.normal = tracked.filter(p => p.killed && p.exitCode === 0 && !p.signalCode).length;
+      cleanup.remaining = children.size;
+      cleanup.directoryRemoved = true;
+      assert.equal(cleanup.forced, 0);
+      assert.equal(cleanup.normal, tracked.length);
+    } else console.log('PASS cleanup');
   }
 }

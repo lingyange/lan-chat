@@ -55,7 +55,7 @@ async function browser({offline = false, protection} = {}) {
   });
   ctx.window = ctx;
   const run = code => vm.runInContext(code, ctx);
-  for (const name of ['offline', 'db', 'client']) {
+  for (const name of ['offline', 'db', 'protocol', 'client']) {
     if (name === 'client' && protection) {
       const store = ctx.OfflineStore.create();
       store.hasEncrypted = protection;
@@ -664,6 +664,7 @@ test('public feed add, remove and clear commit only acknowledged topics', async 
   const add = () => { b.get('#feedTopic').value = 'IT'; b.get('#feedAdd').click(); };
   const deny = () => { const {id,kind} = b.sent.at(-1); b.receive({type:'denied',id,action:kind,ok:false}); };
   add(); deny();
+  assert.match(b.get('#toastHost').children.at(-1).textContent, /订阅权限/);
   assert.deepEqual(topics(),[]);
   assert.deepEqual(saved(),[]);
   add();

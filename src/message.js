@@ -1,13 +1,9 @@
 import { randomBytes } from "node:crypto";
+import "../public/protocol.js";
 
 export const TTL_DEFAULT = 6;
 export const MAX_TEXT = 4000;
-export const DEFAULT_CHANNEL = "general";
-export const CHANNEL_RE = /^[a-zA-Z0-9_\-\u4e00-\u9fa5]{1,32}$/;
-
-export function isValidChannel(ch) {
-  return typeof ch === "string" && CHANNEL_RE.test(ch);
-}
+export const { DEFAULT_CHANNEL, CHANNEL_RE, isValidChannel } = globalThis.LanChatProtocol;
 
 export function normalizeChannel(msg) {
   return isValidChannel(msg && msg.channel) ? msg.channel : DEFAULT_CHANNEL;

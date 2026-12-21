@@ -18,12 +18,14 @@ import { hostname, networkInterfaces } from "node:os";
 import { createServer as createNetServer } from "node:net";
 import { makeId, isValidChat, isValidBroadcast, isValidCountBroadcast, isValidRenameBroadcast, isValidPresenceBroadcast, isValidFileMetaBroadcast, isValidFilePartBroadcast, isValidFileRequestBroadcast, isValidFileCancelBroadcast, isValidReadBroadcast, isValidIdentBroadcast, isFreshIdent, normalizeChannel, DEFAULT_CHANNEL, RECALL_MAX_AGE_MS, isValidChannelAnnounceBroadcast, isValidChannelInterestBroadcast, isValidChannelDeleteProposeBroadcast, isValidChannelDeleteAgreeBroadcast, isValidChannelDeleteDoneBroadcast, isValidHistorySyncRequestBroadcast, isValidHistorySyncReplyBroadcast, isValidRecallBroadcast, isValidVersionUpdateBroadcast, isValidChannel, TTL_DEFAULT, isValidFeedSubscribeBroadcast, isValidFeedUnsubscribeBroadcast, isValidFeedNewsBroadcast, isValidFeedQuoteBroadcast, isSafeFileId, isValidChatAtAiBroadcast, isValidAiReplyBroadcast, MAX_TEXT } from "./message.js";
 import { createDiscovery } from "./discovery.js";
-import { ProxyAgent } from "undici";
+import { createFeedSource } from "./feed.source.js";
+export { sanitizeFeedNewsHtml, decodeHtmlEntities } from "./feed.source.js";
 import { createFileDispatcher, validPartPayload } from "./file.dispatcher.js";
 import { createIdentity, verifyRaw } from "./identity.js";
 import { createIdentityBindings } from "./identity.bind.js";
-import { resolveServerTls, peerTlsEnabled, tlsPeerOptions } from "./tls.js";
+import { resolveServerTls, peerTlsEnabled, tlsPeerOptions, tlsFailureCode } from "./tls.js";
 import { createAccess } from "./access.js";
+import { logEvent, errorCode } from "./diagnostics.js";
 
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
 const COUNT_INTERVAL_MS = 2000;
@@ -120,90 +122,6 @@ export function parseCliArgs(argv) {
   return out;
 }
 
-export function sanitizeFeedNewsHtml(html) {
-  // 解析新闻源正文时做白名单清洗：只保留 <a>（链接）与 <img>（图片）两个标签，
-  // 其余标签一律剥掉（只留内部文字），样式/属性不保留；href/src 做协议白名单，杜绝脚本/样式注入。
-  const src = String(html == null ? "" : html);
-  if (!src) return "";
-  const isDanger = (u) => /^(?:javascript|vbscript|data|text):/i.test(String(u || "").trim());
-  const cleanQ = (v) => v.replace(/^["']|["']$/g, "").replace(/&quot;/g, '"').replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&amp;/g, "&");
-  const escH = (v) => v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const tagRe = /<(\/?)([a-zA-Z][a-zA-Z0-9]*)((?:[^>"']|"[^"]*"|'[^']*')*)\/?>/g;
-  let out = "";
-  let aDepth = 0;
-  let last = 0;
-  let mm;
-  while ((mm = tagRe.exec(src))) {
-    out += src.slice(last, mm.index);
-    last = mm.index + mm[0].length;
-    const name = (mm[2] || "").toLowerCase();
-    const isClose = mm[1] === "/";
-    if (isClose) {
-      if (name === "a" && aDepth > 0) { out += "</a>"; aDepth--; }
-      continue;
-    }
-    const attrs = mm[3] || "";
-    if (name === "a") {
-      const h = /href\s*=\s*("[^"]*"|'[^']*'|[^\s/>]+)/i.exec(attrs);
-      const href = h ? cleanQ(h[1]) : "";
-      if (href && !isDanger(href)) { out += '<a href="' + escH(href) + '" target="_blank" rel="noopener">'; aDepth++; }
-      continue;
-    }
-    if (name === "img") {
-      let sattr = /src\s*=\s*("[^"]*"|'[^']*'|[^\s/>]+)/i.exec(attrs);
-      // 懒加载图片常把真实地址放在 data-src/data-original 等属性而 src 为空/占位（占位常为 data: 图）；
-      // 此时回退读取这些属性，避免图片被丢弃。现代响应式图片还可能只用 <img srcset="url 1x, url 2x">（无 src），
-      // 取列表第一个 URL 作为兜底。
-      const resolvedSrc = () => { const a = /src\s*=\s*("[^"]*"|'[^']*'|[^\s/>]+)/i.exec(attrs); return a ? cleanQ(a[1]) : ""; };
-      const firstSrcset = () => { const m = /srcset\s*=\s*("[^"]*"|'[^']*'|[^\s/>]+)/i.exec(attrs); if (!m) return ""; const v = cleanQ(m[1]); const first = (v.split(",")[0] || "").trim().split(/\s+/)[0] || ""; return first; };
-      if (!resolvedSrc() || isDanger(resolvedSrc())) {
-        let sid2 = "";
-        const fallbacks = [
-          () => { const k = "data-src"; const re = /data-src\s*=\s*("[^"]*"|'[^']*'|[^\s/>]+)/i; const mm2 = re.exec(attrs); return mm2 ? cleanQ(mm2[1]) : ""; },
-          () => { const k = "data-original"; const re = /data-original\s*=\s*("[^"]*"|'[^']*'|[^\s/>]+)/i; const mm2 = re.exec(attrs); return mm2 ? cleanQ(mm2[1]) : ""; },
-          () => { const k = "data-lazy-src"; const re = /data-lazy-src\s*=\s*("[^"]*"|'[^']*'|[^\s/>]+)/i; const mm2 = re.exec(attrs); return mm2 ? cleanQ(mm2[1]) : ""; },
-          () => { const k = "data-url"; const re = /data-url\s*=\s*("[^"]*"|'[^']*'|[^\s/>]+)/i; const mm2 = re.exec(attrs); return mm2 ? cleanQ(mm2[1]) : ""; },
-          firstSrcset,
-        ];
-        for (const get of fallbacks) { const v = get(); if (v && !isDanger(v)) { sid2 = v; break; } }
-        if (sid2) sattr = [null, sid2];
-      }
-      const sid = sattr ? cleanQ(sattr[1]) : "";
-      if (sid && !isDanger(sid)) {
-        const aattr = /alt\s*=\s*("[^"]*"|'[^']*'|[^\s/>]+)/i.exec(attrs);
-        const alt = aattr ? cleanQ(aattr[1]) : "";
-        out += '<img src="' + escH(sid) + '"' + (alt ? ' alt="' + escH(alt) + '"' : "") + '>';
-      }
-      continue;
-    }
-    // 其余标签：丢开/闭标签标记，内部文字继续累积
-  }
-  out += src.slice(last);
-  return out.trim();
-}
-
-// RSS <title>/<description> 内的内容常是 XML 转义后的 HTML（如 &lt;img&gt;），必须先把实体
-// 解码成真实 <tag>，后续 stripHtml/sanitizeFeedNewsHtml 才能按 HTML 处理；否则前端会看到
-// 一串字面的 &lt;...&gt; 标签文本。单次正则消费避免双重解码（&amp;lt; 只解成 &lt; 而非 <）。
-export function decodeHtmlEntities(s) {
-  return String(s == null ? "" : s).replace(/&(?:lt|gt|quot|apos|nbsp|amp|#\d+|#[xX][0-9a-fA-F]+);/g, (m) => {
-    switch (m) {
-      case "&lt;": return "<";
-      case "&gt;": return ">";
-      case "&quot;": return '"';
-      case "&apos;": return "'";
-      case "&nbsp;": return "\u00a0";
-      case "&amp;": return "&";
-      default: {
-        const hex = /^&#[xX]([0-9a-fA-F]+);$/.exec(m);
-        const dec = /^&#(\d+);$/.exec(m);
-        const code = hex ? parseInt(hex[1], 16) : dec ? parseInt(dec[1], 10) : NaN;
-        return Number.isFinite(code) ? String.fromCodePoint(code) : m;
-      }
-    }
-  });
-}
-
 export function truncateText(s, max) {
   if (typeof s !== "string") return "";
   return s.length > max ? s.slice(0, max) : s;
@@ -281,13 +199,14 @@ function browserQuote(q) {
 
 export async function startNode({ cfg, dataDir = "data", publicDir = "public", shareDir = "share", listenHost, discoveryEnabled = true }) {
   let tlsOpts, peerOptions;
-  const forcePeerTls = peerTlsEnabled(null, process.env);
+  let forcePeerTls;
   try {
+    forcePeerTls = peerTlsEnabled(null, process.env);
     tlsOpts = resolveServerTls(cfg, process.env, dataDir);
     // Freeze trust before bootstrap, including for peers discovered later.
     peerOptions = tlsOpts ? { rejectUnauthorized: true, ca: tlsOpts.ca } : tlsPeerOptions(cfg.tls, process.env);
   } catch (e) {
-    console.error("[tls] 启动失败：", String(e && e.message || e));
+    logEvent("tls-start-failed", { code: tlsFailureCode(e) }, "error");
     throw e;
   }
   if (cfg._bootstrap) {
@@ -364,7 +283,8 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
         },
       };
     } catch (e) {
-      throw new Error(`本地加密初始化失败：${e.message}`, { cause: e });
+      throw new Error(e?.message === "Invalid enc-salt: expected 16 bytes"
+        ? "本地加密初始化失败：Invalid enc-salt: expected 16 bytes" : "本地加密初始化失败", { cause: e });
     }
   } else {
     console.log("[node] 未提供 STORAGE_PASSPHRASE/--passphrase，主钥子钥通道未开启；频道口令仍可加密其频道");
@@ -434,7 +354,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     }
     try { history.removeByChannel(channel); }
     catch (err) {
-      console.warn('[history] channel deletion failed:', err.code || err.name);
+      logEvent('history-delete-failed', { code: errorCode(err) }, 'warn');
       for (const ws of browserSockets.values()) sendBrowser(ws, { type: 'channel-delete-cancelled', reqId, channel });
       return false;
     }
@@ -667,7 +587,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
         history.removeByFileIds(new Set(pending.keys()), pending);
         return true;
       } catch (err) {
-        console.warn("[history] file cleanup failed:", err.code || err.name);
+        logEvent('history-cleanup-failed', { code: errorCode(err) }, 'warn');
         return false;
       }
     });
@@ -686,7 +606,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
       } else if (!history.append({ id, ...file, storedAt }, { publication: true })) return fileSaveError(fileId);
     } catch { return fileSaveError(fileId); }
     try { fileStore.finishHistory(fileId); }
-    catch (err) { console.warn('[history] file marker cleanup failed:', err.code || err.name); }
+    catch (err) { logEvent('history-marker-failed', { code: errorCode(err) }, 'warn'); }
     if (existing) return;
     for (const ws of browserSockets.values()) sendBrowser(ws, { type: 'file', id, ...file, url: '/file/' + fileId });
   }
@@ -934,6 +854,8 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
   }
   // Only the configured dial or its challenge-confirmed reverse socket can speak for this ID.
   function handleSensitivePeer(ws, m) {
+    if (m.kind === 'feed-subscribe' && access.feedPolicy !== undefined &&
+        !['authenticated', 'restricted'].includes(access.feedPolicy)) return true;
     const admin = isValidChannelDeleteProposeBroadcast(m) || isValidChannelDeleteAgreeBroadcast(m) || isValidChannelDeleteDoneBroadcast(m);
     if (!admin && !isValidFeedNewsBroadcast(m) && !isValidFeedQuoteBroadcast(m) && !isValidAiReplyBroadcast(m) &&
         !isValidFeedSubscribeBroadcast(m) && !isValidFeedUnsubscribeBroadcast(m) && !isValidChatAtAiBroadcast(m)) return false;
@@ -1057,7 +979,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     try {
       if (!history.recall(m.msgId, m.channel, rec)) return;
     } catch (err) {
-      console.warn('[history] recall not accepted:', err.code || err.name);
+      logEvent('history-recall-failed', { code: errorCode(err) }, 'warn');
       return;
     }
     const row = history.select(m.channel, new Set([m.msgId])).get(m.msgId);
@@ -1074,7 +996,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     if (m.rec !== undefined || m.recalled !== undefined || (m.channel !== undefined && !isValidChannel(m.channel))) return;
     let result;
     try { result = history.acceptChat(m); } catch (err) {
-      console.warn("[history] chat not accepted:", err.code || err.name);
+      logEvent('history-chat-failed', { code: errorCode(err) }, 'warn');
       return;
     }
     // A sync reply can precede the first live frame. Forward it without a second UI echo.
@@ -1101,10 +1023,10 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
       };
       relay.incoming(reply);
     } catch (err) {
-      console.log(`[ai] 调用失败: ${err && (err.message || err)}`);
+      logEvent("ai-failed", { code: errorCode(err) }, "warn");
       const fallback = {
         type: "broadcast", kind: "ai-reply", src: self.id, channel: m.channel, id: makeId(self.id),
-        text: `AI 暂时不可用：${err && err.message ? err.message : "未知错误"}`, prompt: m.text,
+        text: "AI 暂时不可用", prompt: m.text,
         reqId: m.reqId, nick: "AI", ts: Date.now(), ttl: TTL_DEFAULT, path: [],
       };
       relay.incoming(fallback);
@@ -1130,170 +1052,70 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
   let mockN = 0;
   const mockNewsSource = async () => [{ title: `模拟新闻 ${++mockN}`, link: "https://example.com/n" + mockN, desc: `这是模拟新闻 ${mockN} 的内容摘要，用于本地无网演示可点击展开阅读的正文。`, pubDate: Date.now() }];
   const mockStockSource = async () => ({ price: 100 + mockN, chg: 1, pct: 1, ts: Date.now() });
-  function stripHtml(s) { return String(s).replace(/<[^>]+>/g, "").trim(); }
-  // 代理：优先读环境变量 FEED_PROXY（user:pass@host:port 或 host:port），其次 cfg.feed.proxy。
-  // 公司 MC 网关为 TLS 中间人，需关闭远端证书严格校验（仅在使用代理时）。
-  let feedProxyAgent = null;
-  function buildFeedProxyAgent() {
-    const raw = (process.env.FEED_PROXY || (cfg.feed && cfg.feed.proxy) || "").trim();
-    if (!raw) return null;
-    let uri = raw;
-    if (!/^[a-z]+:\/\//i.test(uri)) uri = "http://" + uri;
-    const opts = { uri, requestTls: { rejectUnauthorized: false } };
-    const at = uri.indexOf("@");
-    if (at > 0) {
-      const cred = uri.slice(uri.indexOf("//") + 2, at);
-      if (cred.includes(":")) {
-        const [u, p] = cred.split(":");
-        opts.token = "Basic " + Buffer.from(u + ":" + p).toString("base64");
-      }
-    }
-    try { return new ProxyAgent(opts); } catch (e) { console.log(`[feed] 代理初始化失败: ${e.message}`); return null; }
-  }
-  async function feedFetch(url, init) {
-    if (!feedProxyAgent) feedProxyAgent = buildFeedProxyAgent();
-    if (feedProxyAgent) return fetch(url, Object.assign({}, init, { dispatcher: feedProxyAgent }));
-    return fetch(url, init);
-  }
-  function decodeText(buf) {
-    try {
-      const utf8 = new TextDecoder("utf-8", { fatal: false }).decode(buf);
-      if (!utf8.includes("\uFFFD")) return utf8;
-      const gbk = new TextDecoder("gbk").decode(buf);
-      return gbk.includes("\uFFFD") ? utf8 : gbk;
-    } catch { return buf.toString("utf-8"); }
-  }
-  // 通用 JSONP-free 列表页抓取：newsUrl 为文章页/RSS 源，newsParser 决定解析方式。
-  //   csdn（默认）：CSDN 首页格式，按 article/details 链接 + h4 标题解析；
-  //   rss：标准 RSS/XML，按 <item> 抽 title/link。
-  // 去重取前 N 条，失败回退空数组。
-  async function fetchParseNews(u, parser, topic) {
-    const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36";
-    try {
-      console.log(`[feed] 抓取新闻源: parser=${parser} url=${u} topic=${topic}`);
-      const extraHeaders = parser === "jin10" ? { "x-app-id": "bVBF4FyRTn5NJF5n", "x-version": "1.0.0", "Accept": "application/json" } : {};
-      const res = await feedFetch(u, { signal: AbortSignal.timeout(8000), headers: { "User-Agent": UA, ...extraHeaders } });
-      if (!res.ok) { console.log(`[feed] 新闻源 HTTP ${res.status}，返回空`); return []; }
-      const buf = Buffer.from(await res.arrayBuffer());
-      const text = decodeText(buf);
-      console.log(`[feed] 新闻源已返回 ${buf.length} 字节`);
-      const items = [];
-      const seen = new Set();
-      const MAX = 15;
-      if (parser === "rss") {
-        const itemRe = /<item>[\s\S]*?<\/item>/g;
-        const tRe = /<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/;
-        const lRe = /<link>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/link>/;
-        const dRe = /<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/i;
-        const pubDateRe = /<pubDate>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/pubDate>/i;
-        let m;
-        while ((m = itemRe.exec(text)) && items.length < MAX) {
-          const t = tRe.exec(m[0]);
-          const l = lRe.exec(m[0]);
-          if (t && l) {
-            const dd = dRe.exec(m[0]);
-            const desc = dd ? sanitizeFeedNewsHtml(decodeHtmlEntities(dd[1])).replace(/\s+/g, " ").trim() : "";
-            const pm = pubDateRe.exec(m[0]);
-            const rawPub = pm ? decodeHtmlEntities(pm[1]).trim() : "";
-            const pubDate = rawPub ? Date.parse(rawPub) : NaN;
-            items.push({ title: stripHtml(decodeHtmlEntities(t[1])), link: stripHtml(decodeHtmlEntities(l[1])) || "", desc, hash: "", pubDate });
-          }
-        }
-        console.log(`[feed] rss 解析出 ${items.length} 条`);
-        return items;
-      }
-      // jin10 快讯：flash-api JSON（data[]，VIP 锁定项跳过）
-      if (parser === "jin10") {
-        let j = null;
-        try { j = JSON.parse(text); } catch { console.log("[feed] jin10 返回非 JSON"); return []; }
-        const list = Array.isArray(j.data) ? j.data : [];
-        for (const it of list) {
-          if (items.length >= MAX) break;
-          const d = it && it.data;
-          if (!d || d.lock) continue; // VIP 锁定快讯跳过
-          const rawHtml = String(d.content || "");
-          const body = stripHtml(rawHtml).replace(/\s+/g, " ").trim(); // 纯文本正文（用于拆标题）
-          if (!body) continue;
-          // 标题：优先 data.title（页面 right-common-title，多为金十整理汇总标题）；
-          // 否则取正文开头的【头条】片段作为标题，其余作为正文。
-          let head = stripHtml(String(d.title || "")).replace(/\s+/g, " ").trim();
-          let desc = sanitizeFeedNewsHtml(rawHtml).replace(/\s+/g, " ").trim(); // 正文保留链接/图片
-          if (!head) {
-            const z = /^(【[^】]*】\s*)/.exec(body);
-            if (z) { head = z[1]; desc = desc.replace(/^【[^】]*】\s*/, "").trim() || desc; }
-            else { head = body.length > 60 ? body.slice(0, 60) + "…" : body; }
-          }
-          const key = String((it && it.id) || "") || body;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          const timeText = (it && it.time) || "";
-          items.push({
-            title: head,
-            desc,
-            link: it && it.id ? "https://flash.jin10.com/detail/" + it.id : "",
-            hash: "",
-            pubDate: timeText ? Date.parse(timeText.replace(" ", "T")) : Date.now(),
-          });
-        }
-        console.log(`[feed] jin10 解析出 ${items.length} 条`);
-        return items;
-      }
-      // csdn 风格
-      const linkRe = /<a[^>]+href="((?:\/\/|https:\/\/)blog\.csdn\.net\/[^".]+\/article\/details\/\d+)[^"]*"[^>]*>([\s\S]*?)<\/a>/g;
-      const titleRe = /<h4[^>]*>([\s\S]*?)<\/h4>/;
-      let mm;
-      while ((mm = linkRe.exec(text)) && items.length < MAX) {
-        const url = mm[1].startsWith("//") ? "https:" + mm[1] : mm[1];
-        if (seen.has(url)) continue;
-        seen.add(url);
-        const block = mm[2];
-        const h4 = titleRe.exec(block);
-        const title = stripHtml(h4 ? h4[1] : block).replace(/\s+/g, " ").trim();
-        if (title) items.push({ title, link: url, hash: "" });
-      }
-      console.log(`[feed] csdn 解析出 ${items.length} 条`);
-      return items;
-    } catch (err) { console.log(`[feed] 抓取/解析失败: ${err && (err.message || err)}`); return []; }
-  }
+  const feedSource = createFeedSource({ feedConfig: cfg.feed || {} });
   async function fetchRssNews(topic) {
     const u = (cfg.feed && cfg.feed.newsUrl) || "https://blog.csdn.net/";
     const parser = (cfg.feed && cfg.feed.newsParser) || "csdn";
-    return fetchParseNews(u, parser, topic);
-  }
-  // 免费行情源：新浪美股实时（公开端点，失败回退 null）
-  async function defaultStockSource(t) {
-    try {
-      // 兼容纯6位代码（自动补交易所前缀）与已带前缀的 sh/sz 形式
-      const raw = (t || "").trim().toLowerCase();
-      let code = "";
-      if (/^\d{6}$/.test(raw)) code = (raw[0] === "6" || raw[0] === "5" || raw[0] === "9") ? "sh" + raw : "sz" + raw;
-      else if (/^[a-z]{2}\d{6}$/.test(raw)) code = raw;
-      if (!code) return null;
-      const res = await feedFetch(`https://hq.sinajs.cn/list=${code}`, { signal: AbortSignal.timeout(6000), headers: { Referer: "https://finance.sina.com.cn" } });
-      if (!res.ok) return null;
-      const buf = Buffer.from(await res.arrayBuffer());
-      const text = decodeText(buf);
-      const mm = /="(.*?)"/.exec(text);
-      if (!mm) return null;
-      const p = mm[1].split(",");
-      if (p.length < 4 || !p[3]) return null;
-      const price = parseFloat(p[3]);
-      const prev = parseFloat(p[2]);
-      const ok = (chg) => Number.isFinite(chg);
-      const chg = ok(prev) ? parseFloat((price - prev).toFixed(3)) : 0;
-      const pct = ok(prev) && prev !== 0 ? parseFloat(((price - prev) / prev * 100).toFixed(2)) : 0;
-      return { price, chg, pct, ts: Date.now() };
-    } catch { return null; }
+    return feedSource.fetchParseNews(u, parser, topic);
   }
   const defaultNewsSource = fetchRssNews;
   const sourceNews = cfg.feed && cfg.feed.mockSources ? mockNewsSource
     : (cfg.feed && cfg.feed.sourceNews ? cfg.feed.sourceNews : defaultNewsSource);
   const sourceStock = cfg.feed && cfg.feed.mockSources ? mockStockSource
-    : (cfg.feed && cfg.feed.sourceStock ? cfg.feed.sourceStock : defaultStockSource);
+    : (cfg.feed && cfg.feed.sourceStock ? cfg.feed.sourceStock : feedSource.defaultStockSource);
 
   const proxyRaw = ((process.env.FEED_PROXY || "").trim() || (cfg.feed && cfg.feed.proxy || "")).trim();
   if (cfg.feed && cfg.feed.gateway && !cfg.feed.mockSources && !proxyRaw) {
-    console.log("[feed] 注意：本节点为真实源网关却未配置代理（FEED_PROXY 未设置）。若机器无法直连外网，真实源抓取将返回 0 条。可用：FEED_PROXY='user:pass@host:port' node src/node.js …");
+    logEvent("feed-proxy-failed", { code: "config" }, "warn");
+  }
+
+  // Preset subscriptions never enter the relay or share custom-source results.
+  const localFeeds = new Map();
+  function leaveFeed(ws, id) {
+    const entry = localFeeds.get(id);
+    if (!entry?.readers.delete(ws)) return;
+    ws._localFeeds.delete(id);
+    if (!entry.readers.size) {
+      entry.frames = [];
+      if (!entry.busy) localFeeds.delete(id);
+    }
+  }
+
+  async function pollPreset(entry) {
+    if (!cfg.feed?.gateway || entry.busy) return;
+    entry.busy = true;
+    const {channel, topic, feedType, readers} = entry;
+    try {
+      const frames = [];
+      if (feedType === 'news') {
+        for (const item of await sourceNews(topic) || []) {
+          if (!item || typeof item.title !== 'string' || !item.title) continue;
+          const {title, link, pubDate, desc} = item;
+          const hash = item.hash || sha256(Buffer.from(title + '|' + link));
+          frames.push({type:'feed-news', channel, topic, item:{title, link, pubDate, desc, hash}, ts:Date.now()});
+          if (frames.length >= 30) break;
+        }
+      } else if (isTradingTime()) {
+        const q = await sourceStock(topic);
+        if (Number.isInteger(q?.ts) && Number.isFinite(q.price)) {
+          const {price, chg, pct, ts} = q;
+          frames.push({type:'feed-quote', channel, ticker:topic, quote:{price, chg, pct, ts}, ts:Date.now()});
+        }
+      }
+      if (!frames.length) return;
+      const seen = new Set(entry.frames.map(frame => frame.item?.hash));
+      entry.frames = frames;
+      for (const frame of frames) {
+        if (frame.item && seen.has(frame.item.hash)) continue;
+        if (frame.item) seen.add(frame.item.hash);
+        for (const reader of readers) sendBrowser(reader, frame);
+      }
+    } catch (error) {
+      logEvent('feed-http-failed', { code:errorCode(error) }, 'warn');
+    } finally {
+      entry.busy = false;
+      if (!readers.size) localFeeds.delete(entry.id);
+    }
   }
 
   async function feedGateway(freshChannel) {
@@ -1303,7 +1125,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     if (typeof freshChannel === "string" && freshChannel) seenFeed.delete(freshChannel);
     let nSubs = 0;
     for (const s of feedState.values()) nSubs += s.size;
-    if (nSubs > 0) console.log(`[feed] 网关周期：${feedState.size} 个频道 / ${nSubs} 个订阅`);
+    if (nSubs > 0) logEvent("feed-cycle", { channels: feedState.size, subscriptions: nSubs });
     for (const [channel, subs] of feedState) {
       for (const key of subs) {
         const sep = key.indexOf(":");
@@ -1314,21 +1136,21 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
           let items;
           if (!cfg.feed.mockSources && ov && typeof ov.newsUrl === "string" && ov.newsUrl.trim()) {
             // 该频道自定义了新闻源（URL+解析方式），用覆盖源而非节点全局默认
-            items = await Promise.resolve(fetchParseNews(ov.newsUrl.trim(), (ov.newsParser || "rss"), topic)).catch(() => []);
+            items = await Promise.resolve(feedSource.fetchParseNews(ov.newsUrl.trim(), (ov.newsParser || "rss"), topic)).catch(() => []);
           } else {
             items = await Promise.resolve(sourceNews(topic)).catch(() => []);
           }
-          console.log(`[feed] news topic=${topic} channel=${channel} 拉取返回 ${items.length} 条`);
+          logEvent("feed-news", { count: items.length });
           for (const it of items || []) {
             if (!it || typeof it.title !== "string" || it.title.length === 0) continue;
             const hash = typeof it.hash === "string" && it.hash ? it.hash : sha256(Buffer.from(it.title + "|" + it.link));
             let chSeen = seenFeed.get(channel);
             if (!chSeen) { chSeen = new Set(); seenFeed.set(channel, chSeen); }
-            if (chSeen.has(hash)) { console.log(`[feed] 已去重跳过: ${it.title.length > 24 ? it.title.slice(0, 24) + "…" : it.title}`); continue; }
+            if (chSeen.has(hash)) { logEvent("feed-duplicate"); continue; }
             chSeen.add(hash);
             const frame = { type: "broadcast", kind: "feed-news", channel, topic, item: { title: it.title, link: it.link, pubDate: it.pubDate, hash, desc: typeof it.desc === "string" ? it.desc : "" }, id: makeId(self.id), src: self.id, ts: Date.now(), ttl: TTL_DEFAULT, path: [] };
             relay.incoming(frame);
-            console.log(`[feed] 已广播 feed-news channel=${channel} title=${it.title.length > 30 ? it.title.slice(0, 30) + "…" : it.title}`);
+            logEvent("feed-news", { count: 1 });
           }
         } else {
           if (!isTradingTime()) continue; // 非交易日/交易时段不拉取、不广播行情
@@ -1336,9 +1158,9 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
           if (q && Number.isInteger(q.ts) && Number.isFinite(q.price)) {
             const frame = { type: "broadcast", kind: "feed-quote", channel, ticker: topic, quote: { price: q.price, chg: q.chg, pct: q.pct, ts: q.ts }, id: makeId(self.id), src: self.id, ts: Date.now(), ttl: TTL_DEFAULT, path: [] };
             relay.incoming(frame);
-            console.log(`[feed] 已广播 feed-quote channel=${channel} ticker=${topic} price=${q.price}`);
+            logEvent("feed-quote", { count: 1 });
           } else {
-            console.log(`[feed] 行情 topic=${topic} 返回 ${q ? "无效" : "null"}（离线或源不可用）`);
+            logEvent("feed-quote", { count: 0 });
           }
         }
       }
@@ -1348,7 +1170,10 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
   function startFeedTimer() {
     if (!cfg.feed || !cfg.feed.gateway) return;
     const iv = (cfg.feed.newsIntervalMs || 30000);
-    feedTimer = setInterval(() => { feedGateway(); }, iv);
+    feedTimer = setInterval(() => {
+      feedGateway();
+      for (const entry of localFeeds.values()) pollPreset(entry);
+    }, iv);
     feedTimer.unref?.();
   }
   let feedTimer = null;
@@ -1359,10 +1184,10 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     // 节点间 P2P 走 wss:// 还是 ws://：优先看该 peer 自身 tls 标志；TLS_PEERS=1 时强制全部走 wss（用于全员启用 TLS 的网络）。
     const peerTls = forcePeerTls || n.tls === true;
     const warnHandshake = (err) => {
-      const code = (err && err.code) || (err && err.message) || "error";
+      const code = errorCode(err);
       if (state.warnCode === code) return;
       state.warnCode = code;
-      console.warn(`[tls] 对端 ${n.id} (${n.host}:${n.port}) wss 握手失败: ${code}；仅重试，不回退明文`);
+      logEvent("tls-peer-failed", { code }, "warn");
     };
     const connect = () => {
       if (state.stopped) return;
@@ -1532,10 +1357,11 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
           if (!cfg.feed?.gateway) { reply({ ok: false, error: "测试解析需要开启真实源网关" }); return; }
           if (cfg.feed.mockSources) { reply({ ok: false, error: "模拟源模式不抓取外部源，测试解析需要开启真实源网关" }); return; }
           try {
-            const items = await fetchParseNews(url, parser, "probe");
+            const items = await feedSource.fetchParseNews(url, parser, "probe", true);
+            if (typeof items === "string") { reply({ ok: false, error: "新闻源暂不可用", code: items }); return; }
             reply({ ok: true, count: items.length, titles: items.slice(0, 5).map((i) => i.title) });
           } catch (e) {
-            reply({ ok: false, error: (e && e.message) || String(e) });
+            reply({ ok: false, error: "新闻源暂不可用", code: errorCode(e) });
           }
         })();
         return;
@@ -1708,29 +1534,61 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
         return;
       } else if (isValidChatAtAiBroadcast(m) || isValidFeedSubscribeBroadcast(m) || isValidFeedUnsubscribeBroadcast(m)) {
         const gateway = access.allow(m.kind, ws._verifiedPub);
-        if (!ws._verifiedPub || (!gateway && (m.kind === 'chat-at-ai' || (cfg.feed?.gateway && !mockSources)))) {
-          return allowDenied(ws, m.kind, {id:m.id, channel:m.channel, reqId:m.reqId});
-        }
+        const deny = code => allowDenied(ws, m.kind, {id:m.id, channel:m.channel, reqId:m.reqId, code});
+        if (!ws._verifiedPub) return deny();
         // Browser src is a client ID, never a node credential.
         m.src = self.id;
         m.path = [];
         if (m.kind === 'chat-at-ai') {
+          if (!gateway) return deny();
           m.nick = ws._nick;
           return relay.incoming(m);
         }
-        const feed = { type: m.kind === 'feed-subscribe' ? 'feed-subscribed' : 'feed-unsubscribed',
+        const policy = access.feedPolicy;
+        const subscribe = m.kind === 'feed-subscribe';
+        if (policy === undefined) {
+          if (!gateway && cfg.feed?.gateway && !mockSources) return deny();
+        } else if (policy === 'restricted') {
+          if (!gateway) return deny();
+        } else if (policy !== 'authenticated' && (policy !== 'disabled' || subscribe)) return deny();
+
+        const feed = { type: subscribe ? 'feed-subscribed' : 'feed-unsubscribed',
           id: m.id, channel: m.channel, feedType: m.feedType, topic: m.topic };
+        if (policy === 'disabled') return sendBrowser(ws, feed);
+        if (!gateway && policy === 'authenticated') {
+          const id = `${m.channel}:${m.feedType}:${m.topic}`;
+          ws._localFeeds ??= new Set();
+          const now = Date.now();
+          const bucket = subscribe ? '_feedTimes' : '_unsubTimes';
+          ws[bucket] = (ws[bucket] || []).filter(ts => now - ts < 10000);
+          if (ws[bucket].length >= 32 && (subscribe || !ws._localFeeds.has(id))) return deny('feed-rate');
+          if (ws[bucket].length < 32) ws[bucket].push(now);
+          if (subscribe) {
+            if (!cfg.feed?.gateway) return deny('feed-unavailable');
+            if (m.topic.length > 128 || (m.feedType === 'stock' && !/^\d{6}$/.test(m.topic))) return deny('feed-topic');
+            if (ws._localFeeds.has(id)) return sendBrowser(ws, feed);
+            const existing = localFeeds.get(id);
+            if (ws._localFeeds.size >= 16 || (!existing && localFeeds.size >= 128)) return deny('feed-limit');
+            const entry = existing || {id, channel:m.channel, topic:m.topic, feedType:m.feedType, readers:new Set(), frames:[]};
+            localFeeds.set(id, entry);
+            entry.readers.add(ws);
+            ws._localFeeds.add(id);
+            sendBrowser(ws, feed);
+            if (!existing) pollPreset(entry);
+            else for (const frame of entry.frames) sendBrowser(ws, frame);
+            return;
+          }
+          leaveFeed(ws, id);
+          return sendBrowser(ws, feed);
+        }
         // 登记该浏览器对 (channel, topic) 的订阅，供 onFeedForwarded 按订阅匹配投递（而非仅按当前频道）
         if (!ws._feeds) ws._feeds = new Map();
         let perChannel = ws._feeds.get(m.channel);
         if (!perChannel) { perChannel = new Set(); ws._feeds.set(m.channel, perChannel); }
         if (m.kind === "feed-subscribe") perChannel.add(m.topic);
         else { perChannel.delete(m.topic); if (perChannel.size === 0) ws._feeds.delete(m.channel); }
-        let fresh = false;
-        if (m.kind === "feed-subscribe") {
-          fresh = addFeed(m);
-          if (fresh) seenFeed.delete(m.channel);
-        } else removeFeed(m);
+        const fresh = subscribe && addFeed(m);
+        if (!subscribe) removeFeed(m);
         sendBrowser(ws, feed);
         // Local-only subscriptions must not trigger a remote gateway fetch.
         if (gateway) relay.incoming(m);
@@ -1739,6 +1597,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
       }
     });
     function unregister() {
+      for (const id of ws._localFeeds || []) leaveFeed(ws, id);
       ws._challenge = null;
       for (const st of peerSockets.values()) if (st.incoming === ws) {
         st.sync?.close();
@@ -1786,6 +1645,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
           clearInterval(cleanupTimer);
           clearInterval(versionTimer);
           if (feedTimer) { clearInterval(feedTimer); feedTimer = null; }
+          feedSource.close();
           for (const ws of browserSockets.values()) { try { ws.close(); } catch {} }
           browserSockets.clear();
           for (const st of peerSockets.values()) {
@@ -1814,10 +1674,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   try {
     const cli = parseCliArgs(process.argv);
     const cfg = loadConfig(cli.config, cli.id);
-    const { id, port, protocol } = await startNode({ cfg });
-    console.log(`[node] ${id} 已启动，监听 ${protocol}://127.0.0.1:${port}`);
+    await startNode({ cfg });
+    logEvent("node-start");
   } catch (e) {
-    console.error("[node] 启动失败：", String(e && e.message || e));
+    logEvent("node-start-failed", { code: tlsFailureCode(e) }, "error");
     process.exit(1);
   }
 }

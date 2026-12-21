@@ -104,6 +104,41 @@ test("backup failure leaves primary intact", t => {
   assert.deepEqual(readFileSync(file), before);
 });
 
+test('encryption startup error does not forward synthetic filesystem message', async t => {
+  const { dataDir } = fixture(t);
+  const salt = join(dataDir, 'enc-salt');
+  mkdirSync(salt);
+  const env = process.env;
+  process.env = { ...env, STORAGE_PASSPHRASE: 'synthetic', CHANNEL_PASSES: '{}' };
+  t.after(() => { process.env = env; });
+  await assert.rejects(startNode({ cfg: { self: { id: 'test', host: '127.0.0.1', port: 0 }, peers: [] },
+    dataDir, publicDir: dataDir, shareDir: dataDir, discoveryEnabled: false }), err => {
+    assert.ok(err.cause);
+    assert.doesNotMatch(err.message, /history-storage-|EISDIR|read.*directory/);
+    return true;
+  });
+});
+
+test('history warnings omit synthetic channel names while locked and memory-only rows remain protected', t => {
+  const { open, file } = fixture(t);
+  const channel = 'CANARY_HISTORY_CHANNEL';
+  const lines = [];
+  t.mock.method(console, 'warn', (...args) => lines.push(args.join(' ')));
+  const key = byte => ({ getKey: () => Buffer.alloc(32, byte) });
+  open(key(1)).append({ id: 'locked', channel });
+  const before = readFileSync(file);
+  const locked = open(key(2));
+  locked.append({ id: 'memory', channel });
+  assert.deepEqual(readFileSync(file), before);
+  const { open: openMemory } = fixture(t);
+  const memory = openMemory();
+  memory.append({ id: 'memory-only', channel: 'CANARY_MEMORY_CHANNEL' });
+  assert.equal(memory.list('CANARY_MEMORY_CHANNEL').length, 1);
+  assert.ok(lines.some(line => line.includes('[history-locked]')));
+  assert.ok(lines.some(line => line.includes('[history-memory-only]')));
+  assert.doesNotMatch(lines.join('\n'), /CANARY_HISTORY_CHANNEL|CANARY_MEMORY_CHANNEL/);
+});
+
 test("legacy private plaintext without a key survives unrelated network chat", { timeout: 5000 }, async t => {
   const { dataDir, file, open } = fixture(t);
   const legacy = JSON.stringify([{ id: "old", channel: "private" }]);

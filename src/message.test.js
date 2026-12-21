@@ -1,6 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { CHANNEL_RE } from "./message.js";
 import { parseSeqFromId, makeId, isValidChat, isValidBroadcast, isValidCountBroadcast, isValidRenameBroadcast, isValidPresenceBroadcast, isValidReadBroadcast, isValidFileMetaBroadcast, isValidFilePartBroadcast, isValidFileRequestBroadcast, isValidFileCancelBroadcast, isValidIdentBroadcast, isFreshIdent, IDENT_MAX_AGE_MS, TTL_DEFAULT, DEFAULT_CHANNEL, isValidChannel, normalizeChannel, isValidChannelAnnounceBroadcast, isValidChannelInterestBroadcast, isValidChannelDeleteProposeBroadcast, isValidChannelDeleteAgreeBroadcast, isValidChannelDeleteDoneBroadcast, isValidHistorySyncRequestBroadcast, isValidHistorySyncReplyBroadcast, isValidFeedSubscribeBroadcast, isValidFeedUnsubscribeBroadcast, isValidFeedNewsBroadcast, isValidFeedQuoteBroadcast, isSafeFileId, isValidRecallBroadcast, isValidVersionUpdateBroadcast, isValidChatAtAiBroadcast, isValidAiReplyBroadcast } from "./message.js";
+
+test("共享频道规则", () => {
+  const api = globalThis.LanChatProtocol;
+  assert.ok(api);
+  assert.ok(Object.isFrozen(api));
+  assert.equal(api.DEFAULT_CHANNEL, "general");
+  assert.equal(DEFAULT_CHANNEL, api.DEFAULT_CHANNEL);
+  assert.ok(api.CHANNEL_RE instanceof RegExp);
+  assert.equal(CHANNEL_RE, api.CHANNEL_RE);
+  assert.equal(isValidChannel, api.isValidChannel);
+  for (const value of ["a", "123", "项目-1_v2", "一", "\u9fa5", "a".repeat(32)]) {
+    assert.equal(isValidChannel(value), true, JSON.stringify(value));
+  }
+  for (const value of ["", "a".repeat(33), "\u4dff", "\u9fa6", " a", "!", 123, null, ["abc"]]) {
+    assert.equal(isValidChannel(value), false, JSON.stringify(value));
+  }
+});
 
 test("makeId 生成带节点前缀的唯一 id", () => {
   const a = makeId("c-3000");

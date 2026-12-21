@@ -28,6 +28,7 @@ export function createAccess(cfg) {
     return actions[action]?.has(id) ?? false;
   }
   return {
+    feedPolicy: raw.feedPolicy,
     actions: Object.keys(actions).sort(),
     allow,
   };

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, symlinkSync } from "node:fs";
 import { createServer } from "node:net";
 import { once } from "node:events";
@@ -10,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer as createHttpsServer } from "node:https";
 import { WebSocketServer, WebSocket } from "ws";
-import { resolveServerTls, resolvePeerTls, tlsPeerOptions } from "./tls.js";
+import { resolveServerTls, resolvePeerTls, tlsPeerOptions, tlsFailureCode } from "./tls.js";
 
 import { startNode } from "./node.js";
 import { createIdentity } from "./identity.js";
@@ -196,7 +198,8 @@ test("resolveServerTls: cfg.tls=true 使用已有文件，文件损坏抛错", (
 test("resolveServerTls: cfg.tls=true 仅存在其中一个文件时不覆盖已有证书，抛错", (t) => {
   const { dataDir, cleanEnv, srv } = fixture(t);
   writeFileSync(join(dataDir, "tls-key.pem"), srv.key);
-  assert.throws(() => resolveServerTls({ tls: true }, cleanEnv, dataDir), /tls-cert|证书/);
+  assert.throws(() => resolveServerTls({ tls: true }, cleanEnv, dataDir), /TLS 自动模式文件不完整/);
+  assert.throws(() => resolveServerTls({ tls: true }, cleanEnv, dataDir), (e) => tlsFailureCode(e) === "missing-file");
   assert.equal(readFileSync(join(dataDir, "tls-key.pem"), "utf8"), srv.key);
 });
 
@@ -228,7 +231,7 @@ test("resolveServerTls: TLS_CERT_FILE 与 TLS_KEY_FILE 读取文件", (t) => {
 
 test("resolveServerTls: TLS_CERT_FILE 缺失抛错", (t) => {
   const { dir, dataDir, cleanEnv, srv } = fixture(t);
-  assert.throws(() => resolveServerTls(undefined, { TLS_CERT_FILE: join(dir, "missing.pem"), TLS_KEY_FILE: srv.keyFile }, dataDir), /missing\.pem|读取/);
+  assert.throws(() => resolveServerTls(undefined, { TLS_CERT_FILE: join(dir, "missing.pem"), TLS_KEY_FILE: srv.keyFile }, dataDir), /TLS 证书 cert文件 读取失败/);
 });
 
 test("resolveServerTls: TLS_KEY 非空而 TLS_CERT 空 抛错", (t) => {
@@ -248,7 +251,7 @@ test("resolveServerTls: 无效 PEM 抛错", (t) => {
   const { dataDir, cleanEnv } = fixture(t);
   assert.throws(() => resolveServerTls(undefined, { TLS_KEY: "garbage", TLS_CERT: "garbage" }, dataDir), /密钥|证书|PEM|tls/i);
   assert.throws(() => resolveServerTls({ tls: { key: "   ", cert: "   " } }, cleanEnv, dataDir), /密钥|证书|空|PEM|tls/i);
-  assert.throws(() => resolveServerTls({ tls: { keyFile: join(dataDir, "missing-key.pem"), certFile: join(dataDir, "missing-cert.pem") } }, cleanEnv, dataDir), /读取|missing/);
+  assert.throws(() => resolveServerTls({ tls: { keyFile: join(dataDir, "missing-key.pem"), certFile: join(dataDir, "missing-cert.pem") } }, cleanEnv, dataDir), /TLS 密钥 key文件 读取失败/);
 });
 
 test("resolveServerTls: cfg.tls 对象支持 key/cert、keyFile/certFile、auto 与 caFile", (t) => {
@@ -410,6 +413,8 @@ test("节点双 wss 互通：TLS_CA_FILE 信任后聊天可达；错误 CA 不�
   await new Promise((r) => setTimeout(r, 150));
 
   // 2) A 用错误 CA 连接 B：握手失败，不会以 ws 回退拿到聊天
+  const warnings = [];
+  t.mock.method(console, "warn", (...args) => warnings.push(args.join(" ")));
   const portA2 = await freePort();
   b2 = await start("tls-b2", await freePort(), { id: 'tls-a2', port: portA2 });
   process.env.TLS_CA_FILE = wrongCa.certFile;
@@ -427,6 +432,8 @@ test("节点双 wss 互通：TLS_CA_FILE 信任后聊天可达；错误 CA 不�
   await new Promise((r) => setTimeout(r, 300));
   wa2.send(JSON.stringify({ type: "chat", id: id2, channel: "general", clientId: "tlsc", nick: "tlsu", text: "wrong-ca-msg", ts: ts2, pub: ident.pubB64, sig: sig2 }));
   assert.equal(await waitAny, null);
+  assert.match(warnings.join("\n"), /\[tls-peer-failed\] code=(?:unknown|certificate)/);
+  assert.doesNotMatch(warnings.join("\n"), /tls-b2|tls-a2|127\.0\.0\.1|SELF_SIGNED|verify|wrong-ca-msg/i);
 });
 
 test("CLI：TLS 配置错误时非零退出且不回退明文", async (t) => {
@@ -444,6 +451,185 @@ test("CLI：TLS 配置错误时非零退出且不回退明文", async (t) => {
   });
   assert.notEqual(result.code, 0, `CLI 必须以非零退出，实际 ${result.code}，stdout=${result.out}`);
   assert.notEqual(result.code, "timeout", "TLS 配置错误不得启动明文监听");
-  assert.match(result.err, /\[tls\]/);
-  assert.match(result.err, /missing-key|读取|密钥/i);
+  assert.match(result.err, /\[tls-start-failed\] code=missing-file/);
+});
+
+test("TLS 配置异常仅包含固定原因，不泄露临时路径或底层错误", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "lctls-CANARY_SECRET-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const missing = join(dir, "CANARY_SECRET-missing.pem");
+  const safeError = (fn, category) => {
+    assert.throws(fn, (e) => {
+      assert.match(e.message, category);
+      assert.doesNotMatch(e.message, /CANARY_SECRET|ENOENT|error:|missing\.pem/);
+      return true;
+    });
+  };
+  safeError(() => tlsPeerOptions(undefined, { TLS_CA_FILE: missing }), /TLS CA 读取失败/);
+  safeError(() => resolveServerTls({ tls: { keyFile: missing, certFile: missing } }, {}, dir), /TLS 密钥 key文件 读取失败/);
+  writeFileSync(join(dir, "CANARY_SECRET-ca.pem"), "CANARY_SECRET bad CA");
+  safeError(() => tlsPeerOptions({ caFile: join(dir, "CANARY_SECRET-ca.pem") }), /TLS CA 无效/);
+  safeError(() => resolveServerTls({ tls: { key: "CANARY_SECRET", cert: "CANARY_SECRET" } }, {}, dir), /TLS 密钥\/证书无效/);
+  safeError(() => resolveServerTls({ tls: { auto: true, openssl: missing } }, {}, dir), /TLS 自签名证书生成失败/);
+});
+
+test("startNode TLS 预检抛错且日志不泄露 CA 路径", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "lctls-CANARY_SECRET-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const saved = process.env;
+  process.env = { TLS_PEERS: "1", TLS_CA_FILE: join(dir, "CANARY_SECRET-ca.pem") };
+  t.after(() => { process.env = saved; });
+  const errors = [];
+  t.mock.method(console, "error", (...args) => errors.push(args.join(" ")));
+  await assert.rejects(startNode({ cfg: { self: { id: "a", host: "127.0.0.1", port: 0 }, peers: [] }, dataDir: dir, publicDir: dir, shareDir: dir, discoveryEnabled: false }), /TLS CA 读取失败/);
+  assert.match(errors.join("\n"), /\[tls-start-failed\] code=missing-file/);
+  assert.doesNotMatch(errors.join("\n"), /CANARY_SECRET/);
+});
+
+test("CLI TLS 预检仅打印固定类别并非零退出", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "lctls-CANARY_SECRET-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cfgPath = join(dir, "nodes.json");
+  writeFileSync(cfgPath, JSON.stringify({ self: { id: "cli", host: "127.0.0.1", port: 0 }, peers: [], tls: { keyFile: join(dir, "CANARY_SECRET-key.pem") } }));
+  const nodePath = fileURLToPath(new URL("./node.js", import.meta.url));
+  const result = await new Promise((resolve) => {
+    const child = spawn(process.execPath, [nodePath, "--config", cfgPath], { cwd: dir, env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR || tmpdir() }, stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("exit", (code) => resolve({ code, stderr }));
+  });
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /\[tls-start-failed\] code=missing-file/);
+  assert.doesNotMatch(result.stderr, /CANARY_SECRET|ENOENT/);
+});
+
+test("TLS_PEERS 开关预检异常仍抛错且只记录固定事件", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "lctls-CANARY_SECRET-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const saved = process.env;
+  process.env = { TLS_PEERS: "CANARY_SECRET" };
+  t.after(() => { process.env = saved; });
+  const errors = [];
+  t.mock.method(console, "error", (...args) => errors.push(args.join(" ")));
+  await assert.rejects(startNode({ cfg: { self: { id: "a", host: "127.0.0.1", port: 0 }, peers: [] }, dataDir: dir, publicDir: dir, shareDir: dir, discoveryEnabled: false }), /TLS_PEERS/);
+  assert.match(errors.join("\n"), /\[tls-start-failed\] code=config/);
+  assert.doesNotMatch(errors.join("\n"), /CANARY_SECRET/);
+});
+
+test("TLS 受控分类：缺文件、无效 PEM、生成失败与配置错误不泄露 canary", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "lctls-CANARY_SECRET-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const missing = join(dir, "CANARY_SECRET-missing.pem");
+  const cases = [
+    [() => tlsPeerOptions(undefined, { TLS_CA_FILE: missing }), "missing-file"],
+    [() => resolveServerTls({ tls: { keyFile: missing } }, {}, dir), "missing-file"],
+    [() => resolveServerTls({ tls: { key: "CANARY_SECRET", cert: "CANARY_SECRET" } }, {}, dir), "invalid-pem"],
+    [() => resolveServerTls({ tls: { auto: true, openssl: missing } }, {}, dir), "generation"],
+    [() => resolveServerTls({ tls: "CANARY_SECRET" }, {}, dir), "config"],
+  ];
+  for (const [fn, code] of cases) {
+    assert.throws(fn, (e) => {
+      assert.equal(tlsFailureCode(e), code);
+      assert.doesNotMatch(e.message, /CANARY_SECRET|ENOENT|error:/);
+      return true;
+    });
+  }
+  assert.equal(tlsFailureCode({ tlsFailureCode: "CANARY_SECRET", message: "CANARY_SECRET" }), "config");
+});
+
+test("自动 TLS 的 lstatSync/mkdtempSync FS 异常被固定分类且不回退明文", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "lctls-CANARY_SECRET-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const saved = process.env;
+  process.env = { TLS: "1" };
+  t.after(() => { process.env = saved; });
+  const errors = [];
+  t.mock.method(console, "error", (...args) => errors.push(args.join(" ")));
+  for (const method of ["lstatSync", "mkdtempSync"]) {
+    const original = fs[method];
+    fs[method] = () => { throw new Error(`CANARY_SECRET ${method} failed ${dir}`); };
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => resolveServerTls({ tls: true }, {}, dir), (e) => {
+        assert.equal(tlsFailureCode(e), "generation");
+        assert.doesNotMatch(e.message, /CANARY_SECRET|failed|lctls-/);
+        return true;
+      });
+      await assert.rejects(startNode({ cfg: { self: { id: "a", host: "127.0.0.1", port: 0 }, peers: [] }, dataDir: dir, publicDir: dir, shareDir: dir, discoveryEnabled: false }), /TLS/);
+      assert.match(errors.at(-1), /\[tls-start-failed\] code=generation/);
+    } finally {
+      fs[method] = original;
+      syncBuiltinESMExports();
+    }
+  }
+  assert.doesNotMatch(errors.join("\n"), /CANARY_SECRET/);
+});
+
+test("自动 TLS 保存证书失败按 generation 分类，保留已写密钥", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "lctls-CANARY_SECRET-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const saved = process.env;
+  process.env = { TLS: "1" };
+  t.after(() => { process.env = saved; });
+  const errors = [];
+  t.mock.method(console, "error", (...args) => errors.push(args.join(" ")));
+  const original = fs.writeFileSync;
+  fs.writeFileSync = (path, ...args) => {
+    if (String(path).endsWith("tls-cert.pem")) throw new Error(`CANARY_SECRET save failed ${path}`);
+    return original(path, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    for (const [name, run] of [
+      ["direct", (dataDir) => resolveServerTls({ tls: true }, {}, dataDir)],
+      ["preflight", (dataDir) => startNode({ cfg: { self: { id: "a", host: "127.0.0.1", port: 0 }, peers: [] }, dataDir, publicDir: dir, shareDir: dir, discoveryEnabled: false })],
+    ]) {
+      const dataDir = join(dir, name);
+      const check = (e) => {
+        assert.equal(e.message, "TLS 自签名证书保存失败");
+        assert.equal(tlsFailureCode(e), "generation");
+        assert.doesNotMatch(e.message, /CANARY_SECRET|failed|lctls-/);
+        return true;
+      };
+      if (name === "direct") assert.throws(() => run(dataDir), check);
+      else await assert.rejects(run(dataDir), check);
+      const keyFile = join(dataDir, "tls-key.pem");
+      const key = readFileSync(keyFile, "utf8");
+      assert.match(key, /BEGIN PRIVATE KEY/);
+      assert.equal(existsSync(join(dataDir, "tls-cert.pem")), false);
+      assert.throws(() => resolveServerTls({ tls: true }, {}, dataDir), (e) => tlsFailureCode(e) === "missing-file");
+      assert.equal(readFileSync(keyFile, "utf8"), key);
+    }
+    assert.match(errors.join("\n"), /\[tls-start-failed\] code=generation/);
+    assert.doesNotMatch(errors.join("\n"), /CANARY_SECRET|save failed|lctls-/);
+  } finally {
+    fs.writeFileSync = original;
+    syncBuiltinESMExports();
+  }
+});
+
+test("CLI TLS 错误按可信类别输出，失败不启动明文", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "lctls-CANARY_SECRET-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const nodePath = fileURLToPath(new URL("./node.js", import.meta.url));
+  for (const [tls, code] of [
+    [{ keyFile: join(dir, "CANARY_SECRET-key.pem") }, "missing-file"],
+    [{ key: "CANARY_SECRET", cert: "CANARY_SECRET" }, "invalid-pem"],
+    [{ auto: true, openssl: join(dir, "CANARY_SECRET-openssl") }, "generation"],
+  ]) {
+    const cfgPath = join(dir, "nodes.json");
+    writeFileSync(cfgPath, JSON.stringify({ self: { id: "cli", host: "127.0.0.1", port: 0 }, peers: [], tls }));
+    const result = await new Promise((resolve) => {
+      const child = spawn(process.execPath, [nodePath, "--config", cfgPath], { cwd: dir, env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR || tmpdir() }, stdio: ["ignore", "pipe", "pipe"] });
+      let stderr = "";
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      const timer = setTimeout(() => { child.kill("SIGKILL"); resolve({ code: "timeout", stderr }); }, 5000);
+      child.on("exit", (exitCode) => { clearTimeout(timer); resolve({ code: exitCode, stderr }); });
+    });
+    assert.notEqual(result.code, 0);
+    assert.notEqual(result.code, "timeout", "不得回退明文监听");
+    assert.match(result.stderr, new RegExp(`\\[tls-start-failed\\] code=${code}`));
+    assert.match(result.stderr, new RegExp(`\\[node-start-failed\\] code=${code}`));
+    assert.doesNotMatch(result.stderr, /CANARY_SECRET|ENOENT|error:|openssl.*failed/i);
+  }
 });

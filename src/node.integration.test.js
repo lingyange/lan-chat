@@ -9,11 +9,128 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { Server } from "node:net";
 import { once } from "node:events";
+import { createServer as createHttpsServer } from "node:https";
+import { execFileSync } from "node:child_process";
 
 const KEY = Buffer.alloc(32, 11);
 const KEY_B64 = KEY.toString("base64");
 
 const nodeCfg = (id, port, peers, extra) => ({ self: { id, host: "127.0.0.1", port }, peers, ...extra });
+
+test('history node failures omit synthetic exception fields without accepting failed chat, recall or deletion', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'diag-history-node-'));
+  const logs = [];
+  const calls = { chat: 0, recall: 0, deletion: 0 };
+  const logWaiters = new Map();
+  t.mock.method(console, 'warn', (...args) => {
+    const line = args.join(' ');
+    logs.push(line);
+    for (const [event, resolve] of logWaiters) if (line.includes(`[${event}]`)) { logWaiters.delete(event); resolve(); }
+  });
+  const waitLog = event => {
+    if (logs.some(line => line.includes(`[${event}]`))) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { logWaiters.delete(event); reject(new Error(`${event} timeout`)); }, 3000);
+      logWaiters.set(event, () => { clearTimeout(timer); resolve(); });
+    });
+  };
+  const frames = [];
+  const waitFrame = (predicate, label) => new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      ws.removeEventListener('message', onMessage);
+      ws.removeEventListener('close', onClose);
+    };
+    const onMessage = e => {
+      const frame = JSON.parse(e.data);
+      if (!predicate(frame)) return;
+      cleanup();
+      resolve(frame);
+    };
+    const onClose = () => { cleanup(); reject(new Error(`${label} socket closed`)); };
+    const timer = setTimeout(() => { cleanup(); reject(new Error(`${label} timeout`)); }, 3000);
+    ws.addEventListener('message', onMessage);
+    ws.addEventListener('close', onClose);
+  });
+  let n, ws;
+  const collectFrame = e => frames.push(JSON.parse(e.data));
+  try {
+    const admin = createIdentity({ dataDir: dir, nodeId: 'diag-history-admin' });
+    n = await isolatedNode({ cfg: nodeCfg('diag-history', await loopbackPort(), [], { access: { admin: [admin.pubB64] } }), dataDir: dir });
+    const failure = () => { throw Object.assign(new Error('CANARY_NODE_MESSAGE'), { code: 'CANARY_NODE_CODE', name: 'CANARY_NODE_NAME' }); };
+    n.history.acceptChat = () => { calls.chat++; failure(); };
+    n.history.recall = () => { calls.recall++; failure(); };
+    n.history.removeByChannel = () => { calls.deletion++; failure(); };
+    ws = new WebSocket(`ws://127.0.0.1:${n.port}`);
+    const challenge = waitFrame(m => m.type === 'challenge', 'login challenge');
+    const connection = new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        ws.removeEventListener('open', onOpen);
+        ws.removeEventListener('error', onError);
+        ws.removeEventListener('close', onClose);
+      };
+      const onOpen = () => { cleanup(); resolve(); };
+      const onError = () => { cleanup(); reject(new Error('login connection failed')); };
+      const onClose = () => { cleanup(); reject(new Error('login connection closed')); };
+      const timer = setTimeout(() => { cleanup(); reject(new Error('login connection timeout')); }, 3000);
+      ws.addEventListener('open', onOpen);
+      ws.addEventListener('error', onError);
+      ws.addEventListener('close', onClose);
+    });
+    const [, { challenge: nonce }] = await Promise.all([connection, challenge]);
+    ws.addEventListener('message', collectFrame);
+    const ready = waitFrame(m => m.type === 'history' && m.channel === 'general', 'login history');
+    ws.send(JSON.stringify({ type: 'hello', nick: 'alice', clientId: 'alicecl', pub: admin.pubB64, challenge: nonce,
+      sig: admin.sign(['hello', 'alicecl', 'alice', admin.pubB64, nonce].join('|')) }));
+    await ready;
+
+    const chat = { type: 'chat', id: 'failed-chat', channel: 'general', clientId: 'alicecl', nick: 'alice', text: 'synthetic', ts: Date.now() };
+    const chatLog = waitLog('history-chat-failed');
+    ws.send(JSON.stringify({ ...chat, pub: admin.pubB64, sig: admin.sign(['chat', chat.channel, chat.clientId, chat.nick, chat.text, chat.ts, chat.id].join('|')) }));
+    await chatLog;
+    const chatBarrier = waitFrame(m => m.type === 'history' && m.requestId === 91, 'chat barrier');
+    ws.send(JSON.stringify({ type: 'history-page', channel: 'general', requestId: 91 }));
+    await chatBarrier;
+    assert.equal(calls.chat, 1);
+    assert.ok(!frames.some(m => m.type === 'chat-ack' && m.id === chat.id));
+    assert.ok(!frames.some(m => m.type === 'chat' && m.id === chat.id));
+    assert.deepEqual(n.history.list(), []);
+
+    n.history.append({ id: 'recall-target', channel: 'general', clientId: 'alicecl', pub: admin.pubB64, nick: 'alice', text: 'existing', ts: Date.now() });
+    const recall = { type: 'recall', clientId: 'alicecl', channel: 'general', msgId: 'recall-target', ts: Date.now() };
+    const recallLog = waitLog('history-recall-failed');
+    ws.send(JSON.stringify({ ...recall, pub: admin.pubB64, sig: admin.sign(['recall', recall.channel, recall.clientId, recall.msgId, recall.ts].join('|')) }));
+    await recallLog;
+    const recallBarrier = waitFrame(m => m.type === 'history' && m.requestId === 92, 'recall barrier');
+    ws.send(JSON.stringify({ type: 'history-page', channel: 'general', requestId: 92 }));
+    await recallBarrier;
+    assert.equal(calls.recall, 1);
+    assert.ok(!frames.some(m => m.type === 'recall' && m.msgId === recall.msgId));
+    assert.equal(n.history.list().find(m => m.id === recall.msgId).recalled, undefined);
+
+    n.history.append({ id: 'keep-channel', channel: 'proj', text: 'existing' });
+    ws.send(JSON.stringify({ type: 'new_channel', channel: 'proj' }));
+    const invite = waitFrame(m => m.type === 'channel-delete-invite' && m.channel === 'proj', 'delete invite');
+    ws.send(JSON.stringify({ type: 'channel-delete-propose', channel: 'proj' }));
+    const { reqId } = await invite;
+    const cancelled = waitFrame(m => m.type === 'channel-delete-cancelled' && m.reqId === reqId, 'delete cancelled');
+    const deleteLog = waitLog('history-delete-failed');
+    ws.send(JSON.stringify({ type: 'channel-delete-agree', channel: 'proj', reqId }));
+    await deleteLog;
+    await cancelled;
+    assert.equal(calls.deletion, 1);
+    assert.ok(!frames.some(m => m.type === 'channel-deleted' && m.channel === 'proj'));
+    assert.deepEqual(n.history.list('proj').map(m => m.id), ['keep-channel']);
+    assert.deepEqual(logs.filter(line => /\[history-(chat|recall|delete)-failed\]/.test(line)), [
+      '[history-chat-failed] code=unknown', '[history-recall-failed] code=unknown', '[history-delete-failed] code=unknown',
+    ]);
+    assert.doesNotMatch(logs.join('\n'), /CANARY_NODE_/);
+  } finally {
+    ws?.removeEventListener('message', collectFrame);
+    ws?.close(); n?.close(); rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 // 共享测试身份：浏览器帧需要 Ed25519 签名（node 端 hello/chat/recall/rename 会校验 sig）。
 // canonical 与 public/client.js 的 signOutbound 保持一致。
@@ -1123,6 +1240,631 @@ test("reachableBroadcastHost：通配/缺失 host 解析为可达局域网 IPv4�
   assert.ok(!["", "0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0", null, undefined].some((h) => reachableBroadcastHost(h) === "127.0.0.1") === (lans.length > 0), "无局域网网卡时才回退 127.0.0.1");
   assert.equal(reachableBroadcastHost("192.168.1.20"), "192.168.1.20", "具体 host 原样返回");
   assert.equal(reachableBroadcastHost("127.0.0.1"), "127.0.0.1", "回环具体 host 原样返回");
+});
+
+test("diagnostic redaction: gateway broadcasts news without logging source, subscription or AI errors", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "diag-node-"));
+  const port = await loopbackPort();
+  const canary = "CANARY_USER:SECRET@host/path";
+  const topic = "CANARY_TOPIC";
+  const channel = "CANARY_CHANNEL";
+  const title = "CANARY_TITLE";
+  const logs = [];
+  for (const level of ["log", "warn", "error"]) t.mock.method(console, level, (...args) => logs.push(args.join(" ")));
+  let calls = 0;
+  const sourceNews = async () => {
+    if (++calls === 1) return [{ title, link: "https://example.invalid/" + canary, pubDate: Date.now() }];
+    throw new Error(canary);
+  };
+  const aiUser = createIdentity({ dataDir: dir, nodeId: "diag-user" });
+  let n;
+  let ws;
+  try {
+    n = await isolatedNode({ cfg: nodeCfg("diag", port, [], {
+      feed: { gateway: true, sourceNews, newsIntervalMs: 30, proxy: canary },
+      ai: { gateway: true, complete: async () => { throw new Error(canary); } },
+      access: { gateway: [aiUser.pubB64] },
+    }), dataDir: dir });
+    ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    await once(ws, "open");
+    await sendHelloAs(ws, "diag", "diag-client", aiUser);
+    ws.send(JSON.stringify({ type: "switch_channel", channel }));
+    await new Promise((r) => setTimeout(r, 100));
+    const newsP = new Promise((resolve) => {
+      const onMessage = (e) => {
+        const m = JSON.parse(e.data);
+        if (m.type === "feed-news") { ws.removeEventListener("message", onMessage); resolve(m); }
+      };
+      ws.addEventListener("message", onMessage);
+    });
+    ws.send(JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel, topic, feedType: "news", src: "diag-client", ts: Date.now(), ttl: 6, path: [], id: "diag-sub" }));
+    const news = await Promise.race([newsP, new Promise((_, reject) => setTimeout(() => reject(new Error("feed timeout")), 3000))]);
+    assert.equal(news.item.title, title);
+    assert.equal(news.topic, topic);
+    await new Promise((r) => setTimeout(r, 100));
+    ws.send(JSON.stringify({ type: "broadcast", kind: "chat-at-ai", channel, text: "hello", src: "diag", nick: "diag", reqId: "diag-ai", ts: Date.now(), ttl: 6, path: [], id: "diag-ai-request" }));
+    await new Promise((r) => setTimeout(r, 150));
+    const output = logs.join("\n");
+    assert.match(output, /\[feed-cycle\]/);
+    assert.match(output, /\[feed-news\]/);
+    assert.match(output, /\[ai-failed\]/);
+    assert.doesNotMatch(output, /CANARY_USER|CANARY_TOPIC|CANARY_CHANNEL|CANARY_TITLE|https:\/\/example\.invalid/);
+  } finally {
+    ws?.close();
+    n?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("diagnostic redaction: default feed fetch logs neither URL nor response body", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "diag-fetch-"));
+  const port = await loopbackPort();
+  const canary = "CANARY_USER:SECRET@host/path";
+  const logs = [];
+  for (const level of ["log", "warn", "error"]) t.mock.method(console, level, (...args) => logs.push(args.join(" ")));
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    if (calls === 1) return { ok: false, status: 503 };
+    if (calls === 2) throw Object.assign(new Error(canary), { code: "ECONNRESET" });
+    return { ok: true, arrayBuffer: async () => Buffer.from(`<rss><item><title>${canary}</title><link>https://example.invalid/item</link></item></rss>`) };
+  });
+  const aiUser = createIdentity({ dataDir: dir, nodeId: "diag-fetch-user" });
+  let n;
+  let ws;
+  try {
+    n = await isolatedNode({ cfg: nodeCfg("diag-fetch", port, [], {
+      feed: { gateway: true, newsUrl: `https://${canary}`, newsParser: "rss", newsIntervalMs: 30 },
+      access: { gateway: [aiUser.pubB64] },
+    }), dataDir: dir });
+    ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    await once(ws, "open");
+    await sendHelloAs(ws, "diag", "diag-fetch-client", aiUser);
+    ws.send(JSON.stringify({ type: "switch_channel", channel: "general" }));
+    await new Promise((r) => setTimeout(r, 100));
+    ws.send(JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel: "general", topic: "CANARY_TOPIC", feedType: "news", src: "diag-fetch-client", ts: Date.now(), ttl: 6, path: [], id: "diag-fetch-sub" }));
+    const until = Date.now() + 3000;
+    while (calls < 3 && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(calls >= 3, "default feed fetch must exercise HTTP, network and successful response paths");
+    const output = logs.join("\n");
+    assert.match(output, /\[feed-http-failed\] code=http status=503/);
+    assert.match(output, /\[feed-parse-failed\] code=connection/);
+    assert.doesNotMatch(output, /CANARY_USER|CANARY_TOPIC|https:\/\/example\.invalid/);
+  } finally {
+    ws?.close();
+    n?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("diagnostic redaction: invalid proxy construction logs a safe failure", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "diag-proxy-"));
+  const port = await loopbackPort();
+  const canary = "CANARY_PROXY_USER:SECRET@host/path";
+  const logs = [];
+  let notify;
+  const logged = new Promise(resolve => { notify = resolve; });
+  for (const level of ["log", "warn", "error"]) t.mock.method(console, level, (...args) => {
+    logs.push(args.join(" "));
+    if (logs.some(line => line.includes("[feed-proxy-failed]"))) notify();
+  });
+  t.mock.method(globalThis, "fetch", async () => ({ ok: false, status: 503 }));
+  const user = createIdentity({ dataDir: dir, nodeId: "diag-proxy-user" });
+  let n;
+  let ws;
+  try {
+    n = await isolatedNode({ cfg: nodeCfg("diag-proxy", port, [], {
+      feed: { gateway: true, proxy: `http://${canary}`, newsIntervalMs: 60000 },
+      access: { gateway: [user.pubB64] },
+    }), dataDir: dir });
+    ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    await once(ws, "open");
+    await sendHelloAs(ws, "proxy", "proxy-client", user);
+    ws.send(JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel: "general", topic: "proxy", feedType: "news", src: "proxy-client", ts: Date.now(), ttl: 6, path: [], id: "diag-proxy-sub" }));
+    const timeout = setTimeout(() => notify(Promise.reject(new Error("proxy failure not logged"))), 3000);
+    try { await logged; } finally { clearTimeout(timeout); }
+    const output = logs.join("\n");
+    assert.match(output, /\[feed-proxy-failed\] code=config/);
+    assert.doesNotMatch(output, /CANARY_PROXY_USER|SECRET@host\/path/);
+  } finally {
+    ws?.close();
+    n?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("diagnostic redaction: quote broadcast omits ticker from logs", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "diag-quote-"));
+  const port = await loopbackPort();
+  const ticker = "CANARY_TICKER";
+  const user = createIdentity({ dataDir: dir, nodeId: "diag-quote-user" });
+  const logs = [];
+  for (const level of ["log", "warn", "error"]) t.mock.method(console, level, (...args) => logs.push(args.join(" ")));
+  const RealDate = Date;
+  t.mock.method(globalThis, "Date", class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [RealDate.UTC(2026, 9, 2, 2, 0)])); }
+    static now() { return RealDate.now(); }
+  });
+  let n;
+  let ws;
+  try {
+    n = await isolatedNode({ cfg: nodeCfg("diag-quote", port, [], {
+      feed: { gateway: true, sourceStock: async () => ({ price: 42, chg: 1, pct: 2, ts: Date.now() }), newsIntervalMs: 60000 },
+      access: { gateway: [user.pubB64] },
+    }), dataDir: dir });
+    ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    await once(ws, "open");
+    await sendHelloAs(ws, "quote", "quote-client", user);
+    const waitQuote = () => new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timeout);
+        ws.removeEventListener("message", onMessage);
+        ws.removeEventListener("close", onClose);
+      };
+      const onMessage = e => {
+        const m = JSON.parse(e.data);
+        if (m.type !== "feed-quote" || m.ticker !== ticker) return;
+        cleanup();
+        resolve(m);
+      };
+      const onClose = () => { cleanup(); reject(new Error("quote socket closed")); };
+      const timeout = setTimeout(() => { cleanup(); reject(new Error("quote timeout")); }, 3000);
+      ws.addEventListener("message", onMessage);
+      ws.addEventListener("close", onClose);
+    });
+    const quote = waitQuote();
+    ws.send(JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel: "general", topic: ticker, feedType: "stock", src: "quote-client", ts: Date.now(), ttl: 6, path: [], id: "diag-quote-sub" }));
+    assert.equal((await quote).ticker, ticker);
+    const output = logs.join("\n");
+    assert.match(output, /\[feed-quote\] count=1/);
+    assert.doesNotMatch(output, /CANARY_TICKER/);
+    await assert.rejects(waitQuote(), /quote timeout/);
+    const pending = waitQuote();
+    ws.close();
+    let closeGuard;
+    try {
+      await Promise.race([
+        assert.rejects(pending, /quote socket closed/),
+        new Promise((_, reject) => { closeGuard = setTimeout(() => reject(new Error("quote close did not reject")), 500); }),
+      ]);
+    } finally { clearTimeout(closeGuard); }
+  } finally {
+    ws?.close();
+    n?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("diagnostic redaction: WSS failure log omits peer ID, address and certificate CN marker", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "diag-wss-"));
+  const logs = [];
+  let notify;
+  const logged = new Promise(resolve => { notify = resolve; });
+  for (const level of ["log", "warn", "error"]) t.mock.method(console, level, (...args) => {
+    logs.push(args.join(" "));
+    if (logs.some(line => line.includes("[tls-peer-failed]"))) notify();
+  });
+  const key = join(dir, "key.pem"), cert = join(dir, "cert.pem");
+  let server;
+  let n;
+  try {
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
+      "-days", "1", "-subj", "/CN=CANARY_HANDSHAKE_ERROR"], { stdio: "ignore" });
+    server = createHttpsServer({ key: readFileSync(key), cert: readFileSync(cert) });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = `127.0.0.1:${server.address().port}`;
+    const previousEnv = process.env;
+    process.env = { ...previousEnv, TLS_CA_FILE: cert };
+    t.after(() => { process.env = previousEnv; });
+    n = await isolatedNode({ cfg: nodeCfg("diag-wss", await loopbackPort(), [
+      { id: "CANARY_PEER_ID", host: "127.0.0.1", port: server.address().port, tls: true },
+    ]), dataDir: dir });
+    const timeout = setTimeout(() => notify(Promise.reject(new Error("WSS failure not logged"))), 3000);
+    try { await logged; } finally { clearTimeout(timeout); }
+    const output = logs.join("\n");
+    assert.match(output, /\[tls-peer-failed\] code=unknown/);
+    assert.doesNotMatch(output, /CANARY_PEER_ID|CANARY_HANDSHAKE_ERROR/);
+    assert.ok(!output.includes(address), "peer address must not be logged");
+  } finally {
+    n?.close();
+    if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("redacted error reply: probe distinguishes fetch failures from empty and preserves successful titles", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "reply-probe-"));
+  const port = await loopbackPort();
+  const canary = "CANARY_USER:SECRET@host/path";
+  const user = createIdentity({ dataDir: dir, nodeId: "probe-user" });
+  const realFetch = globalThis.fetch;
+  const logs = [];
+  t.mock.method(console, "warn", (...args) => logs.push(args.join(" ")));
+  let mode = "throw";
+  const rss = {
+    empty: "<rss><channel></channel></rss>",
+    brokenChannel: "<rss><channel></rss>",
+    extraItems: `<rss><channel>${Array.from({ length: 16 }, (_, i) => `<item><title>item ${i}</title><link>https://example.invalid/${i}</link></item>`).join("")}<item><title>unfinished</channel></rss>`,
+    broken: "<rss><item><title>broken",
+    missingLink: "<rss><channel><item><title>incomplete</title></item></channel></rss>",
+    missingTitle: "<rss><channel><item><link>https://example.invalid/a</link></item></channel></rss>",
+    manyOpenItems: `<rss><channel>${"<item>".repeat(30000)}</channel></rss>`,
+    manyOpenChannels: `<rss>${"<channel>".repeat(12000)}</rss>`,
+    manyOpenTitles: `<rss><channel><item>${"<title>".repeat(12000)}</item></channel></rss>`,
+    cdata: '<rss><channel><item><title><![CDATA[fixture <b>title</b>]]></title><link><![CDATA[https://example.invalid/a]]></link><description><![CDATA[hello]]></description><pubDate>Wed, 02 Oct 2002 08:00:00 GMT</pubDate></item></channel></rss>',
+    cdataItem: '<rss><item><title><![CDATA[hello <item> world]]></title><link>https://example.invalid/a</link></item></rss>',
+    cdataClose: '<rss><item><title><![CDATA[hello </item> world]]></title><link>https://example.invalid/a</link></item></rss>',
+    cdataBoth: '<rss><item><title><![CDATA[hello <item> and </item> world]]></title><link>https://example.invalid/a</link></item></rss>',
+    cdataFields: '<rss><item><title><![CDATA[hello </title> world]]></title><link><![CDATA[https://example.invalid/a</link>b]]></link><description><![CDATA[hello </description> world]]></description><pubDate>Wed, 02 Oct 2002 08:00:00 GMT</pubDate></item></rss>',
+    cdataOpenField: '<rss><item><title><![CDATA[文字 <link>假地址</link>]]></title><link>https://example.invalid/real</link><description><![CDATA[hello <description> world]]></description><pubDate>Wed, 02 Oct 2002 08:00:00 GMT</pubDate></item></rss>',
+    cdataOnlyField: '<rss><item><title><![CDATA[文字 <link>假地址</link>]]></title></item></rss>',
+    nestedItem: '<rss><item><title>outer</title><item><title>inner</title><link>https://example.invalid/b</link></item><link>https://example.invalid/a</link></item></rss>',
+    nonRss: "<html><body>not a feed</body></html>",
+    csdnEmpty: "<!doctype html><html><body><p>No articles today</p></body></html>",
+    csdnJson: '{"data":[]}',
+    jin10Null: "null",
+    success: "<rss><item><title>fixture title</title><link>https://example.invalid/a</link></item></rss>",
+  };
+  let fetches = 0;
+  globalThis.fetch = async () => {
+    fetches++;
+    if (mode === "throw") throw Object.assign(new Error(canary), { code: "ECONNRESET" });
+    if (mode === "unknown") throw new Error(canary);
+    if (mode === "http") return { ok: false, status: 503 };
+    return { ok: true, arrayBuffer: async () => Buffer.from(rss[mode]) };
+  };
+  let n;
+  let ws;
+  try {
+    n = await isolatedNode({ cfg: nodeCfg("reply-probe", port, [], {
+      feed: { gateway: true, newsIntervalMs: 60000, newsUrl: "https://example.invalid/rss", newsParser: "rss" }, access: { admin: [user.pubB64], gateway: [user.pubB64] },
+    }), dataDir: dir });
+    ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    await once(ws, "open");
+    await sendHelloAs(ws, "probe", "probe-client", user);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("probe login timeout")), 3000);
+      const onMessage = (e) => {
+        if (JSON.parse(e.data).type !== "history") return;
+        clearTimeout(timer);
+        ws.removeEventListener("message", onMessage);
+        resolve();
+      };
+      ws.addEventListener("message", onMessage);
+    });
+    const probe = (id, newsParser = "rss") => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { ws.removeEventListener("message", onMessage); reject(new Error("probe timeout")); }, 3000);
+      const onMessage = (e) => {
+        const frame = JSON.parse(e.data);
+        if (frame.type === "denied" && frame.id === id) {
+          clearTimeout(timer);
+          ws.removeEventListener("message", onMessage);
+          reject(new Error(`probe denied: ${frame.action}`));
+          return;
+        }
+        if (frame.type !== "feed-probe-result" || frame.id !== id) return;
+        clearTimeout(timer);
+        ws.removeEventListener("message", onMessage);
+        resolve(frame);
+      };
+      ws.addEventListener("message", onMessage);
+      ws.send(JSON.stringify({ type: "feed-probe", id, channel: "general", newsUrl: "https://example.invalid/rss", newsParser }));
+    });
+    const failure = await probe("network");
+    assert.equal(failure.channel, "general");
+    assert.equal(failure.ok, false);
+    assert.equal(failure.error, "新闻源暂不可用");
+    assert.equal(failure.code, "connection");
+    assert.doesNotMatch(JSON.stringify(failure), /CANARY_USER|SECRET@host/);
+    mode = "unknown";
+    const unknown = await probe("unknown");
+    assert.equal(unknown.ok, false);
+    assert.equal(unknown.code, "unknown");
+    assert.doesNotMatch(JSON.stringify(unknown), /CANARY_USER|SECRET@host/);
+    mode = "http";
+    const http = await probe("http");
+    assert.equal(http.ok, false);
+    assert.equal(http.code, "http");
+    mode = "empty";
+    const beforeJin10 = logs.length;
+    const parse = await probe("parse", "jin10");
+    assert.equal(parse.ok, false);
+    assert.equal(parse.code, "parse");
+    assert.deepEqual(logs.slice(beforeJin10).filter(line => line.includes("[feed-parse-failed]")), ["[feed-parse-failed] code=parse"]);
+    mode = "jin10Null";
+    const beforeJin10Null = logs.length;
+    assert.deepEqual(await probe("jin10Null", "jin10"), { type: "feed-probe-result", id: "jin10Null", channel: "general", ok: false, error: "新闻源暂不可用", code: "parse" });
+    assert.deepEqual(logs.slice(beforeJin10Null).filter(line => line.includes("[feed-parse-failed]")), ["[feed-parse-failed] code=parse"]);
+    mode = "empty";
+    assert.deepEqual(await probe("empty"), { type: "feed-probe-result", id: "empty", channel: "general", ok: true, count: 0, titles: [] });
+    mode = "brokenChannel";
+    assert.deepEqual(await probe("brokenChannel"), { type: "feed-probe-result", id: "brokenChannel", channel: "general", ok: false, error: "新闻源暂不可用", code: "parse" });
+    mode = "extraItems";
+    assert.deepEqual(await probe("extraItems"), { type: "feed-probe-result", id: "extraItems", channel: "general", ok: true, count: 15, titles: ["item 0", "item 1", "item 2", "item 3", "item 4"] });
+    mode = "csdnJson";
+    const beforeCsdnJson = logs.length;
+    assert.deepEqual(await probe("csdnJson", "csdn"), { type: "feed-probe-result", id: "csdnJson", channel: "general", ok: false, error: "新闻源暂不可用", code: "parse" });
+    assert.deepEqual(logs.slice(beforeCsdnJson).filter(line => line.includes("[feed-parse-failed]")), ["[feed-parse-failed] code=parse"]);
+    mode = "csdnEmpty";
+    assert.deepEqual(await probe("csdnEmpty", "csdn"), { type: "feed-probe-result", id: "csdnEmpty", channel: "general", ok: true, count: 0, titles: [] });
+    mode = "broken";
+    assert.deepEqual(await probe("broken"), { type: "feed-probe-result", id: "broken", channel: "general", ok: false, error: "新闻源暂不可用", code: "parse" });
+    mode = "manyOpenItems";
+    const originalExec = RegExp.prototype.exec;
+    let fullItemScans = 0;
+    RegExp.prototype.exec = function (...args) {
+      if (this.source === String.raw`<item>[\s\S]*?<\/item>`) {
+        fullItemScans++;
+        throw new Error("RSS must not scan for complete items from each opening tag");
+      }
+      return originalExec.apply(this, args);
+    };
+    try {
+      assert.deepEqual(await probe("manyOpenItems"), { type: "feed-probe-result", id: "manyOpenItems", channel: "general", ok: false, error: "新闻源暂不可用", code: "parse" });
+      assert.equal(fullItemScans, 0, "大量未闭合 item 不应调用完整 item 正则");
+    } finally {
+      RegExp.prototype.exec = originalExec;
+    }
+    for (const [id, forbidden] of [
+      ["manyOpenChannels", String.raw`<channel\b[^>]*>[\s\S]*<\/channel\s*>`],
+      ["manyOpenTitles", String.raw`<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>`],
+    ]) {
+      mode = id;
+      let scans = 0;
+      RegExp.prototype.exec = function (...args) {
+        if (this.source === forbidden) scans++;
+        return originalExec.apply(this, args);
+      };
+      try {
+        assert.deepEqual(await probe(id), { type: "feed-probe-result", id, channel: "general", ok: false, error: "新闻源暂不可用", code: "parse" });
+        assert.equal(scans, 0, `${id} 不应以未锚定的闭标签正则重复扫描后缀`);
+      } finally {
+        RegExp.prototype.exec = originalExec;
+      }
+    }
+    for (const id of ["missingLink", "missingTitle", "nonRss"]) {
+      mode = id;
+      assert.deepEqual(await probe(id), { type: "feed-probe-result", id, channel: "general", ok: false, error: "新闻源暂不可用", code: "parse" });
+    }
+    mode = "success";
+    assert.deepEqual(await probe("success"), { type: "feed-probe-result", id: "success", channel: "general", ok: true, count: 1, titles: ["fixture title"] });
+    mode = "cdata";
+    assert.deepEqual(await probe("cdata"), { type: "feed-probe-result", id: "cdata", channel: "general", ok: true, count: 1, titles: ["fixture title"] });
+    mode = "cdataItem";
+    assert.deepEqual(await probe("cdataItem"), { type: "feed-probe-result", id: "cdataItem", channel: "general", ok: true, count: 1, titles: ["hello  world"] });
+    mode = "cdataClose";
+    assert.deepEqual(await probe("cdataClose"), { type: "feed-probe-result", id: "cdataClose", channel: "general", ok: true, count: 1, titles: ["hello  world"] });
+    mode = "cdataBoth";
+    assert.deepEqual(await probe("cdataBoth"), { type: "feed-probe-result", id: "cdataBoth", channel: "general", ok: true, count: 1, titles: ["hello  and  world"] });
+    mode = "cdataFields";
+    assert.deepEqual(await probe("cdataFields"), { type: "feed-probe-result", id: "cdataFields", channel: "general", ok: true, count: 1, titles: ["hello  world"] });
+    mode = "cdataOpenField";
+    assert.deepEqual(await probe("cdataOpenField"), { type: "feed-probe-result", id: "cdataOpenField", channel: "general", ok: true, count: 1, titles: ["文字 假地址"] });
+    mode = "cdataOnlyField";
+    assert.deepEqual(await probe("cdataOnlyField"), { type: "feed-probe-result", id: "cdataOnlyField", channel: "general", ok: false, error: "新闻源暂不可用", code: "parse" });
+    mode = "nestedItem";
+    assert.deepEqual(await probe("nestedItem"), { type: "feed-probe-result", id: "nestedItem", channel: "general", ok: false, error: "新闻源暂不可用", code: "parse" });
+    mode = "missingLink";
+    const frames = [];
+    ws.addEventListener("message", e => frames.push(JSON.parse(e.data)));
+    let finishCycle;
+    const cycle = new Promise(resolve => { finishCycle = resolve; });
+    t.mock.method(console, "log", (...args) => {
+      if (args.join(" ").includes("[feed-news] count=0")) finishCycle();
+    });
+    const before = fetches;
+    ws.send(JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel: "general", topic: "fixture", feedType: "news", src: "probe-client", ts: Date.now(), ttl: 6, path: [], id: "probe-sub" }));
+    let guard;
+    try {
+      await Promise.race([cycle, new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("gateway cycle timeout")), 3000); })]);
+    } finally { clearTimeout(guard); }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(fetches, before + 1, "订阅即时触发一次网关 fetch，不等待定时器");
+    assert.equal(frames.some(frame => frame.type === "feed-news"), false, "同一损坏响应不能产生 feed-news");
+    mode = "cdata";
+    const cdataNews = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { ws.removeEventListener("message", onMessage); reject(new Error("CDATA news timeout")); }, 3000);
+      const onMessage = (e) => {
+        const frame = JSON.parse(e.data);
+        if (frame.type !== "feed-news" || frame.topic !== "fixture") return;
+        clearTimeout(timer);
+        ws.removeEventListener("message", onMessage);
+        resolve(frame.item);
+      };
+      ws.addEventListener("message", onMessage);
+    });
+    ws.send(JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel: "general", topic: "cdata-fixture", feedType: "news", src: "probe-client", ts: Date.now(), ttl: 6, path: [], id: "cdata-sub" }));
+    const cdataItem = await cdataNews;
+    assert.equal(cdataItem.link, "https://example.invalid/a");
+    assert.equal(cdataItem.desc, "hello");
+    assert.equal(cdataItem.pubDate, Date.parse("Wed, 02 Oct 2002 08:00:00 GMT"));
+    mode = "cdataBoth";
+    const bothNews = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { ws.removeEventListener("message", onMessage); reject(new Error("CDATA item news timeout")); }, 3000);
+      const onMessage = (e) => {
+        const frame = JSON.parse(e.data);
+        if (frame.type !== "feed-news" || frame.topic !== "fixture" || frame.item.title !== "hello  and  world") return;
+        clearTimeout(timer);
+        ws.removeEventListener("message", onMessage);
+        resolve(frame);
+      };
+      ws.addEventListener("message", onMessage);
+    });
+    ws.send(JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel: "general", topic: "cdata-both-fixture", feedType: "news", src: "probe-client", ts: Date.now(), ttl: 6, path: [], id: "cdata-both-sub" }));
+    const bothFrame = await bothNews;
+    assert.equal(bothFrame.item.link, "https://example.invalid/a");
+    mode = "cdataFields";
+    const fieldsNews = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { ws.removeEventListener("message", onMessage); reject(new Error("CDATA fields news timeout")); }, 3000);
+      const onMessage = (e) => {
+        const frame = JSON.parse(e.data);
+        if (frame.type !== "feed-news" || frame.topic !== "fixture" || frame.item.title !== "hello  world") return;
+        clearTimeout(timer);
+        ws.removeEventListener("message", onMessage);
+        resolve(frame.item);
+      };
+      ws.addEventListener("message", onMessage);
+    });
+    ws.send(JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel: "general", topic: "cdata-fields-fixture", feedType: "news", src: "probe-client", ts: Date.now(), ttl: 6, path: [], id: "cdata-fields-sub" }));
+    const fieldsItem = await fieldsNews;
+    assert.equal(fieldsItem.link, "https://example.invalid/ab");
+    assert.equal(fieldsItem.desc, "hello world");
+    assert.equal(fieldsItem.pubDate, Date.parse("Wed, 02 Oct 2002 08:00:00 GMT"));
+    mode = "cdataOpenField";
+    const openFieldNews = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { ws.removeEventListener("message", onMessage); reject(new Error("CDATA opening field news timeout")); }, 3000);
+      const onMessage = (e) => {
+        const frame = JSON.parse(e.data);
+        if (frame.type !== "feed-news" || frame.topic !== "fixture" || frame.item.title !== "文字 假地址") return;
+        clearTimeout(timer);
+        ws.removeEventListener("message", onMessage);
+        resolve(frame.item);
+      };
+      ws.addEventListener("message", onMessage);
+    });
+    ws.send(JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel: "general", topic: "cdata-open-fixture", feedType: "news", src: "probe-client", ts: Date.now(), ttl: 6, path: [], id: "cdata-open-sub" }));
+    const openFieldItem = await openFieldNews;
+    assert.equal(openFieldItem.link, "https://example.invalid/real");
+    assert.equal(openFieldItem.desc, "hello world");
+    assert.equal(openFieldItem.pubDate, Date.parse("Wed, 02 Oct 2002 08:00:00 GMT"));
+  } finally {
+    ws?.close();
+    n?.close();
+    globalThis.fetch = realFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("RSS gateway logs only damaged feeds and retains complete items before bad entries", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rss-partial-"));
+  const user = createIdentity({ dataDir: dir, nodeId: "rss-partial-user" });
+  const realFetch = globalThis.fetch;
+  const logs = [];
+  for (const level of ["log", "warn", "error"]) t.mock.method(console, level, (...args) => logs.push(args.join(" ")));
+  const complete = '<item><title>complete fixture</title><link>https://example.invalid/complete</link><description>safe body</description><pubDate>Wed, 02 Oct 2002 08:00:00 GMT</pubDate></item>';
+  const feeds = {
+    damaged: `<rss><channel>${complete}<item><title>CANARY_BAD_ITEM</title></channel></rss>`,
+    missing: `<rss><channel>${complete}<item><title>CANARY_BAD_ITEM</title></item></channel></rss>`,
+    structural: "<rss><channel>CANARY_BAD_ITEM</rss>",
+    badOnly: "<rss><channel><item><title>CANARY_BAD_ITEM</title></item></channel></rss>",
+    empty: "<rss><channel></channel></rss>",
+  };
+  let body;
+  globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => Buffer.from(body) });
+  try {
+    for (const [kind, xml] of Object.entries(feeds)) {
+      body = xml;
+      const port = await loopbackPort();
+      let n, ws;
+      try {
+        n = await isolatedNode({ cfg: nodeCfg(`rss-partial-${kind}`, port, [], {
+          feed: { gateway: true, newsIntervalMs: 60000, newsUrl: "https://example.invalid/rss", newsParser: "rss" },
+          access: { admin: [user.pubB64], gateway: [user.pubB64] },
+        }), dataDir: dir });
+        ws = new WebSocket(`ws://127.0.0.1:${port}`);
+        await once(ws, "open");
+        await sendHelloAs(ws, "partial", `partial-${kind}`, user);
+        const awaitFrame = (predicate, label) => new Promise((resolve, reject) => {
+          const timer = setTimeout(() => { ws.removeEventListener("message", onMessage); reject(new Error(`${label} timeout`)); }, 3000);
+          const onMessage = e => {
+            const frame = JSON.parse(e.data);
+            if (!predicate(frame)) return;
+            clearTimeout(timer);
+            ws.removeEventListener("message", onMessage);
+            resolve(frame);
+          };
+          ws.addEventListener("message", onMessage);
+        });
+        await awaitFrame(frame => frame.type === "history", "login");
+        const beforeProbe = logs.length;
+        const probe = awaitFrame(frame => frame.type === "feed-probe-result" && frame.id === kind, "probe");
+        ws.send(JSON.stringify({ type: "feed-probe", id: kind, channel: "general", newsUrl: "https://example.invalid/rss", newsParser: "rss" }));
+        assert.deepEqual(await probe, kind === "empty"
+          ? { type: "feed-probe-result", id: kind, channel: "general", ok: true, count: 0, titles: [] }
+          : { type: "feed-probe-result", id: kind, channel: "general", ok: false, error: "新闻源暂不可用", code: "parse" });
+        const parseLogs = () => logs.slice(beforeProbe).filter(line => line.includes("[feed-parse-failed]"));
+        assert.deepEqual(parseLogs(), kind === "empty" ? [] : ["[feed-parse-failed] code=parse"]);
+
+        const frames = [];
+        ws.addEventListener("message", e => frames.push(JSON.parse(e.data)));
+        let finishCycle;
+        const cycle = new Promise(resolve => { finishCycle = resolve; });
+        const logStart = logs.length;
+        const logMock = t.mock.method(console, "log", (...args) => {
+          const line = args.join(" ");
+          logs.push(line);
+          if (line === `[feed-news] count=${kind === "damaged" || kind === "missing" ? 1 : 0}`) finishCycle();
+        });
+        const news = kind === "damaged" || kind === "missing"
+          ? awaitFrame(frame => frame.type === "feed-news" && frame.topic === kind, "partial news") : null;
+        ws.send(JSON.stringify({ type: "broadcast", kind: "feed-subscribe", channel: "general", topic: kind, feedType: "news", src: `partial-${kind}`, ts: Date.now(), ttl: 6, path: [], id: `partial-sub-${kind}` }));
+        let guard;
+        try {
+          await Promise.race([cycle, new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("gateway cycle timeout")), 3000); })]);
+          if (news) {
+            const frame = await news;
+            assert.equal(frame.channel, "general");
+            assert.equal(frame.item.title, "complete fixture");
+            assert.equal(frame.item.link, "https://example.invalid/complete");
+            assert.equal(frame.item.desc, "safe body");
+            assert.equal(frame.item.pubDate, Date.parse("Wed, 02 Oct 2002 08:00:00 GMT"));
+          } else {
+            await new Promise(resolve => setImmediate(resolve));
+            assert.equal(frames.some(frame => frame.type === "feed-news"), false);
+          }
+          assert.deepEqual(logs.slice(logStart).filter(line => line.includes("[feed-parse-failed]")),
+            kind === "empty" ? [] : ["[feed-parse-failed] code=parse"]);
+          assert.doesNotMatch(logs.join("\n"), /CANARY_BAD_ITEM|example\.invalid\/complete/);
+        } finally { clearTimeout(guard); logMock.mock.restore(); }
+      } finally {
+        ws?.close();
+        n?.close();
+      }
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("redacted error reply: AI failure retains request correlation without exception text", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "reply-ai-"));
+  const port = await loopbackPort();
+  const canary = "CANARY_USER:SECRET@host/path";
+  const user = createIdentity({ dataDir: dir, nodeId: "reply-ai-user" });
+  let n;
+  let ws;
+  try {
+    n = await isolatedNode({ cfg: nodeCfg("reply-ai", port, [], {
+      ai: { gateway: true, complete: async () => { throw new Error(canary); } },
+      access: { gateway: [user.pubB64] },
+    }), dataDir: dir });
+    ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    await once(ws, "open");
+    await sendHelloAs(ws, "ai", "ai-client", user);
+    const reply = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { ws.removeEventListener("message", onMessage); reject(new Error("AI reply timeout")); }, 3000);
+      const onMessage = (e) => {
+        const frame = JSON.parse(e.data);
+        if (frame.type !== "ai-reply" || frame.reqId !== "reply-request") return;
+        clearTimeout(timer);
+        ws.removeEventListener("message", onMessage);
+        resolve(frame);
+      };
+      ws.addEventListener("message", onMessage);
+    });
+    ws.send(JSON.stringify({ type: "broadcast", kind: "chat-at-ai", channel: "general", text: "synthetic prompt", src: "ai-client", nick: "ai", reqId: "reply-request", ts: Date.now(), ttl: 6, path: [], id: "reply-frame" }));
+    const frame = await reply;
+    assert.equal(frame.channel, "general");
+    assert.equal(frame.prompt, "synthetic prompt");
+    assert.equal(frame.text, "AI 暂时不可用");
+    assert.doesNotMatch(JSON.stringify(frame), /CANARY_USER|SECRET@host/);
+  } finally {
+    ws?.close();
+    n?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("AI: 网关(mock) 处理 chat-at-ai 返回 ai-reply（总结词附新闻）", async () => {

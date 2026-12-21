@@ -180,7 +180,7 @@ test("浏览器授权接线：默认拒绝删除、网关配置与真实探测�
 
 test("浏览器授权接线：白名单公钥允许删除、网关配置与探测", { timeout: 15000 }, async (t) => {
   const dir = dirOf(t);
-  t.mock.method(globalThis, 'fetch', async () => new Response('<item><title>fixture</title><link>https://example.invalid/</link></item>'));
+  t.mock.method(globalThis, 'fetch', async () => new Response('<rss><channel><item><title>fixture</title><link>https://example.invalid/</link></item></channel></rss>'));
   const idAdmin = createIdentity({ dataDir: dir, nodeId: "browser-admin" });
   const { url } = await startNodeWith(t, {
     self: { id: "access-n2", port: 0, host: "127.0.0.1" }, peers: [],
@@ -261,6 +261,47 @@ test("模拟源保留：登录即可拉取模拟新闻，探测仍需管理权�
 const frame = (kind, id, src) => ({type:'broadcast', kind, id, src, channel:'general', ts:Date.now(), ttl:6, path:[],
   text:'question', nick:'user', reqId:id, feedType:'news', topic:'IT'});
 
+test('authenticated feed uses preset sources without AI or management rights', async t => {
+  const dir = dirOf(t);
+  const sourceNews = t.mock.fn(async topic => [{title:topic,link:'https://example.invalid/'}]);
+  const {url} = await startNodeWith(t, {self:{id:'local',port:0},peers:[],access:{feedPolicy:'authenticated'},
+    feed:{gateway:true,sourceNews,sourceStock:async()=>null}},dir);
+  const ws = await connect(t,url);
+  async function request(id, kind='feed-subscribe', topic='IT', feedType='news') {
+    ws.send(JSON.stringify({...frame(kind,id,'u'),topic,feedType}));
+    return waitFor(ws,m=>m.id===id,id);
+  }
+  assert.equal((await request('anonymous')).type,'denied');
+  await login(ws,createIdentity({dataDir:dir,nodeId:'user'}),'u','user');
+  assert.equal((await request('news')).type,'feed-subscribed');
+  await waitFor(ws,m=>m.type==='feed-news','preset news');
+  assert.equal((await request('repeat')).type,'feed-subscribed');
+  assert.equal((await request('stock','feed-subscribe','600519','stock')).type,'feed-subscribed');
+  assert.equal(sourceNews.mock.callCount(),1);
+  assert.equal((await request('ai','chat-at-ai')).type,'denied');
+  ws.send(JSON.stringify({type:'channel-feeds-set',channel:'general',newsUrl:'https://example.invalid/',id:'source'}));
+  assert.equal((await waitFor(ws,m=>m.id==='source','source')).type,'denied');
+  for (let i=0;i<14;i++) assert.equal((await request(`sub${i}`,'feed-subscribe',`t${i}`)).type,'feed-subscribed');
+  assert.equal((await request('limit','feed-subscribe','extra')).code,'feed-limit');
+  assert.equal((await request('remove','feed-unsubscribe')).type,'feed-unsubscribed');
+  for (let i=0;i<16;i++) await request(`repeat${i}`,'feed-subscribe','t0');
+  assert.equal((await request('rate','feed-subscribe','extra')).code,'feed-rate');
+});
+
+for (const feedPolicy of ['restricted','disabled','invalid']) test(`feed policy ${feedPolicy} controls mock subscriptions`, async t => {
+  const dir = dirOf(t);
+  const allowed = createIdentity({dataDir:dir,nodeId:'allowed'});
+  const {url} = await startNodeWith(t,{self:{id:'local',port:0},peers:[],access:{feedPolicy,gateway:[allowed.pubB64]},
+    feed:{gateway:true,mockSources:true}},dir);
+  for (const user of [createIdentity({dataDir:dir,nodeId:'user'}),allowed]) {
+    const ws = await connect(t,url);
+    await login(ws,user,user===allowed?'ok':'u','reader');
+    ws.send(JSON.stringify(frame('feed-subscribe','sub','reader')));
+    assert.equal((await waitFor(ws,m=>m.id==='sub','sub')).type,
+      user===allowed && feedPolicy==='restricted'?'feed-subscribed':'denied');
+  }
+});
+
 for (const mockSources of [true, false]) test(`真实 AI 与抓取只认当前会话的 gateway 公钥，mockSources=${mockSources}`, async t => {
   const dir = dirOf(t);
   const user = createIdentity({dataDir:dir, nodeId:'user'});
@@ -314,7 +355,38 @@ test('出站连接只接受对应白名单邻居，模拟模式也不信自报�
   assert.deepEqual(ws._frames.filter(m=>m.type==='ai-reply').map(m=>m.reqId),['peer']);
 });
 
-for (const trusted of [false,true]) test(`双节点删除与订阅实际投递，白名单=${trusted}`, { timeout: 15000 }, async (t) => {
+test('resubscribing while a preset fetch is pending reuses it', async t => {
+  const dir = dirOf(t);
+  const pending = Promise.withResolvers();
+  const sourceNews = t.mock.fn(() => pending.promise);
+  const {url} = await startNodeWith(t,{self:{id:'local',port:0},peers:[],access:{feedPolicy:'authenticated'},feed:{gateway:true,sourceNews}},dir);
+  const ws = await connect(t,url);
+  await login(ws,createIdentity({dataDir:dir,nodeId:'reader'}),'u','user');
+  for (const [id,kind] of [['one','feed-subscribe'],['two','feed-unsubscribe'],['three','feed-subscribe']]) {
+    ws.send(JSON.stringify(frame(kind,id,'u')));
+    assert.equal((await waitFor(ws,m=>m.id===id,id)).type,kind+'d');
+  }
+  pending.resolve([{title:'ready',link:'https://example.invalid/'}]);
+  await waitFor(ws,m=>m.type==='feed-news','pending fetch');
+  assert.equal(sourceNews.mock.callCount(),1);
+});
+
+test('local readers share preset results independently of gateway subscriptions', async t => {
+  const dir = dirOf(t);
+  const gateway = createIdentity({dataDir:dir,nodeId:'gateway'});
+  const sourceNews = t.mock.fn(async () => [{title:'preset',link:'https://example.invalid/'}]);
+  const {url} = await startNodeWith(t,{self:{id:'local',port:0},peers:[],access:{feedPolicy:'authenticated',gateway:[gateway.pubB64]},
+    feed:{gateway:true,sourceNews}},dir);
+  for (const name of ['gateway','first','second']) {
+    const ws = await connect(t,url);
+    await login(ws,name==='gateway'?gateway:createIdentity({dataDir:dir,nodeId:name}),name,name);
+    ws.send(JSON.stringify(frame('feed-subscribe',name,name)));
+    assert.equal((await waitFor(ws,m=>m.type==='feed-news',name,1500)).item.title,'preset');
+  }
+  assert.equal(sourceNews.mock.callCount(),2);
+});
+
+for (const [trusted,feedPolicy] of [[false],[true],[true,'disabled']]) test(`双节点删除与订阅实际投递，白名单=${trusted}, policy=${feedPolicy}`, { timeout: 15000 }, async (t) => {
   const dir = dirOf(t);
   const idA = createIdentity({ dataDir: dir, nodeId: "browser-peer-admin" });
   const reservation = new Server().listen(0,'127.0.0.1');
@@ -330,7 +402,7 @@ for (const trusted of [false,true]) test(`双节点删除与订阅实际投递�
   const bStart = await startNodeWith(t, {
     self: { id: "peer-b", port: portB, host: "127.0.0.1" },
     peers: [{ id: "peer-a", host: "127.0.0.1", port: a.port }],
-    access: { peers: trusted ? ['peer-a'] : [] },
+    access: { peers: trusted ? ['peer-a'] : [], feedPolicy },
     feed: { gateway: true, sourceNews, newsIntervalMs: 60000 },
   }, join(dir, "b"));
   await new Promise((r) => setTimeout(r, 600));
@@ -343,8 +415,9 @@ for (const trusted of [false,true]) test(`双节点删除与订阅实际投递�
   wa.send(JSON.stringify(frame('feed-subscribe','remote','wa')));
   wa.send(JSON.stringify({ type: "new_channel", channel: "pchan" }));
   await waitFor(wb,m=>m.type==='channels' && m.list.includes('pchan'),'channel received');
-  assert.equal(sourceNews.mock.callCount(),Number(trusted));
-  if (trusted) assert.equal((await waitFor(wa,m=>m.type==='feed-news','remote news')).item.title,'remote news');
+  const subscribed = trusted && feedPolicy !== 'disabled';
+  assert.equal(sourceNews.mock.callCount(),Number(subscribed));
+  if (subscribed) assert.equal((await waitFor(wa,m=>m.type==='feed-news','remote news')).item.title,'remote news');
   wa.send(JSON.stringify({ type: "channel-delete-propose", channel: "pchan" }));
   const invite = await waitFor(wa, (m) => m.type === "channel-delete-invite" && m.channel === "pchan", "invite");
   assert.ok(invite.reqId);

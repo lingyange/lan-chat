@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { DEFAULT_CHANNEL, normalizeChannel } from "./message.js";
 import { encrypt, decrypt } from "./crypto.js";
+import { logEvent } from "./diagnostics.js";
 
 export const MAX_RECALL_PROOFS = 8;
 export function pendingRecall(row) {
@@ -45,7 +46,7 @@ export function createHistory({ dataDir, nodeId, encryption }) {
   let snapshot = null;
   const plaintext = new Set();
   let warnedOnce = false;
-  const warnOnce = (m) => { if (!warnedOnce) { warnedOnce = true; console.log("[history] " + m); } };
+  const warnOnce = (event) => { if (!warnedOnce) { warnedOnce = true; logEvent(event, {}, "warn"); } };
 
   function channelKey(channel) {
     // 由 encryption.getKey 统一决定：一般频道带口令即返回密钥；general 默认无密钥（明文），
@@ -151,7 +152,7 @@ export function createHistory({ dataDir, nodeId, encryption }) {
       const msgs = decryptWith(keyOptions(channel), val, channel);
       if (msgs === null) {
         locked.set(channel, val);
-        warnOnce(`无法解密频道「${channel}」既有历史（该频道仅保留在内存，不更新备份）`);
+        warnOnce("history-locked");
         continue;
       }
       if (!validMessages(msgs)) throw invalid;
@@ -174,7 +175,7 @@ export function createHistory({ dataDir, nodeId, encryption }) {
       } else if (channel === DEFAULT_CHANNEL) {
         chanObj[channel] = msgs; // general 无口令：明文落盘（默认）
       } else {
-        warnOnce(`频道「${channel}」未落盘（无加密口令），仅内存保留`);
+        warnOnce("history-memory-only");
       }
     }
     return { v: 1, channels: chanObj };
@@ -203,7 +204,7 @@ export function createHistory({ dataDir, nodeId, encryption }) {
     for (const channel of plaintext) {
       if (channelKey(channel)) migrating = true;
       else if (channel !== DEFAULT_CHANNEL) {
-        warnOnce(`旧历史缺少频道「${channel}」密钥，暂停全部历史落盘`);
+        warnOnce("history-persist-paused");
         return;
       }
     }

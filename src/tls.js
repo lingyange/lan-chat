@@ -5,6 +5,18 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+const tlsFailures = new WeakMap();
+
+function tlsError(message, code, cause) {
+  const error = new Error(message, cause === undefined ? undefined : { cause });
+  tlsFailures.set(error, code);
+  return error;
+}
+
+export function tlsFailureCode(error) {
+  return error !== null && (typeof error === "object" || typeof error === "function") ? tlsFailures.get(error) || "config" : "config";
+}
+
 function envFlag(value, name) {
   if (value === undefined || value === "") return false;
   if (typeof value === "string") {
@@ -36,19 +48,18 @@ function readText(path, label) {
   try {
     text = readFileSync(path, "utf8");
   } catch (e) {
-    throw new Error(`TLS ${label} 读取失败: ${path} (${e.code || e.message})`);
+    throw tlsError(`TLS ${label} 读取失败`, "missing-file", e);
   }
   const trimmed = text.trim();
-  if (!trimmed) throw new Error(`TLS ${label} 内容为空: ${path}`);
+  if (!trimmed) throw new Error(`TLS ${label} 内容为空`);
   return trimmed;
 }
 
 function resolveCa(cfg, env) {
   const envPath = env?.TLS_CA_FILE?.trim();
   const path = envPath || cfg?.caFile;
-  const source = envPath ? "TLS_CA_FILE" : path ? "cfg.tls.caFile" : "cfg.tls.ca";
   if (!path && cfg?.ca === undefined) return undefined;
-  const text = path ? readText(path, `CA (${source})`) : cfg.ca;
+  const text = path ? readText(path, "CA") : cfg.ca;
   try {
     // OpenSSL may silently ignore malformed entries in a CA bundle.
     const pem = text.trim();
@@ -61,7 +72,7 @@ function resolveCa(cfg, env) {
     }
     return pem;
   } catch (e) {
-    throw new Error(`TLS CA 无效 (${source}): ${path || ""} (${e.message})`);
+    throw tlsError("TLS CA 无效", "invalid-pem", e);
   }
 }
 
@@ -71,7 +82,7 @@ function validatePair(key, cert) {
   try {
     createSecureContext({ key, cert });
   } catch (e) {
-    throw new Error(`TLS 密钥/证书无效: ${e.message}`);
+    throw tlsError("TLS 密钥/证书无效", "invalid-pem", e);
   }
   return { key, cert };
 }
@@ -80,8 +91,13 @@ function autoGenerate(dataDir, opensslBin = "openssl") {
   const keyFile = join(dataDir, "tls-key.pem");
   const certFile = join(dataDir, "tls-cert.pem");
   const parts = (text) => text.replace(/\r\n/g, "\n").trim();
-  const hasKey = lstatSync(keyFile, { throwIfNoEntry: false });
-  const hasCert = lstatSync(certFile, { throwIfNoEntry: false });
+  let hasKey, hasCert;
+  try {
+    hasKey = lstatSync(keyFile, { throwIfNoEntry: false });
+    hasCert = lstatSync(certFile, { throwIfNoEntry: false });
+  } catch (e) {
+    throw tlsError("TLS 自动模式文件检查失败", "generation", e);
+  }
   if (hasKey && hasCert) {
     const key = parts(readText(keyFile, "密钥文件 tls-key.pem"));
     const cert = parts(readText(certFile, "证书文件 tls-cert.pem"));
@@ -89,10 +105,14 @@ function autoGenerate(dataDir, opensslBin = "openssl") {
     return { key, cert };
   }
   if (hasKey || hasCert) {
-    const missing = hasKey ? certFile : keyFile;
-    throw new Error(`TLS 自动模式文件不完整，缺少 ${missing}（保留已有文件，不覆盖）`);
+    throw tlsError("TLS 自动模式文件不完整（保留已有文件，不覆盖）", "missing-file");
   }
-  const tmpDir = mkdtempSync(join(tmpdir(), "lan-tls-"));
+  let tmpDir;
+  try {
+    tmpDir = mkdtempSync(join(tmpdir(), "lan-tls-"));
+  } catch (e) {
+    throw tlsError("TLS 自签名证书生成失败（需 openssl）", "generation", e);
+  }
   let keyPart, certPart;
   try {
     mkdirSync(dataDir, { recursive: true });
@@ -102,7 +122,7 @@ function autoGenerate(dataDir, opensslBin = "openssl") {
     keyPart = parts(readFileSync(tmpKey, "utf8"));
     certPart = parts(readFileSync(tmpCert, "utf8"));
   } catch (e) {
-    throw new Error(`TLS 自签名证书生成失败（需 openssl）: ${e.message}`);
+    throw tlsError("TLS 自签名证书生成失败（需 openssl）", "generation", e);
   } finally {
     try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }
@@ -111,7 +131,7 @@ function autoGenerate(dataDir, opensslBin = "openssl") {
     writeFileSync(keyFile, keyPart + "\n", { flag: "wx", mode: 0o600 });
     writeFileSync(certFile, certPart + "\n", { flag: "wx", mode: 0o644 });
   } catch (e) {
-    throw new Error(`TLS 自签名证书保存失败: ${e.message}`);
+    throw tlsError("TLS 自签名证书保存失败", "generation", e);
   }
   return pair;
 }

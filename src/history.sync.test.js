@@ -11,9 +11,26 @@ import { startNode } from './node.js';
 import { createIdentity } from './identity.js';
 import { createHistory } from './history.js';
 import { encrypt } from './crypto.js';
+import { createHistorySync } from './history.sync.js';
 
 const host = '127.0.0.1';
 const row = (id, channel = 'general') => ({ id, channel, clientId: 'alice', nick: 'A', text: 'synthetic', ts: 1 });
+
+test('failed sync commit logs no hostile error code or name and sends no notification', t => {
+  const lines = [], sent = [];
+  t.mock.method(console, 'warn', (...args) => lines.push(args.join(' ')));
+  const sync = createHistorySync({ history: {
+    select: () => new Map(),
+    merge: () => { throw Object.assign(new Error('CANARY_SYNC_MESSAGE'), { code: 'CANARY_SYNC_CODE', name: 'CANARY_SYNC_NAME' }); },
+  }, send: m => sent.push(m), notify: () => assert.fail('failed commit must not notify') });
+  t.after(() => sync.close());
+  sync.start('general');
+  sync.receive({ ...sent.pop(), op: 'manifest', entries: [{ id: 'synthetic', recalled: false }], next: null });
+  sync.receive({ ...sent.pop(), op: 'page', messages: [row('synthetic')] });
+  assert.equal(sent.length, 0);
+  assert.match(lines.join('\n'), /history/);
+  assert.doesNotMatch(lines.join('\n'), /CANARY_SYNC_/);
+});
 function proof(key, msgId, channel = 'general', clientId = 'alice') {
   const ts = Date.now();
   return { msgId, channel, clientId, ts, pub: key.pubB64, sig: key.sign(`recall|${channel}|${clientId}|${msgId}|${ts}`) };

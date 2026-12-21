@@ -1,3 +1,4 @@
+const { DEFAULT_CHANNEL, isValidChannel } = globalThis.LanChatProtocol;
 const $ = (s) => document.querySelector(s);
 
 function safeHref(url) {
@@ -121,13 +122,13 @@ let retryNeeded = false;
 let flushing = false;
 let flushAgain = false;
 const identBadges = new Map();
-let currentChannel = "general";
+let currentChannel = DEFAULT_CHANNEL;
 let currentType = "public"; // "public" | "private"：决定同名频道的存储/订阅/数据源归属
 const UNREAD_KEY = "p2p_unread_channels";
 const unreadChannels = new Map(); // 频道名 -> 未读消息数（持久化到 localStorage；切到该频道阅读后清零）
 try { for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem(UNREAD_KEY) || "{}"))) if (v > 0) unreadChannels.set(k, v); } catch {}
 function persistUnread() { try { localStorage.setItem(UNREAD_KEY, JSON.stringify(Object.fromEntries(unreadChannels))); } catch {} }
-const knownChannels = new Set(["general"]);
+const knownChannels = new Set([DEFAULT_CHANNEL]);
 // 纯私人订阅频道：仅本浏览器可见，不进 knownChannels、不广播 new_channel/channel-announce
 let privateChannels = new Set();
 try { privateChannels = new Set(JSON.parse(localStorage.getItem("p2p_private_channels") || "[]")); } catch {}
@@ -267,7 +268,7 @@ function findMsgEl(id) {
 
 // channel 参数来自 recall 帧，避免跨频道撤回把标记写进当前频道（内部按频道类型隔离键标记 store）
 function recallMessage(msgId, channel) {
-  const ch = channel || "general";
+  const ch = channel || DEFAULT_CHANNEL;
   recalledIds.add(JSON.stringify([ch, msgId]));
   writeMessage(ch, msgId, () => store.markRecalled(ch, msgId));
   if (currentType !== "public" || currentChannel !== ch) return;
@@ -673,9 +674,9 @@ async function checkDefaultChannel() {
   if (view !== 0) return;
   switching = true;
   try {
-    const locked = !store.hasKey("general") && await store.hasEncrypted("general");
+    const locked = !store.hasKey(DEFAULT_CHANNEL) && await store.hasEncrypted(DEFAULT_CHANNEL);
     if (view !== 0) return;
-    if (locked) await switchChannel("general", "public");
+    if (locked) await switchChannel(DEFAULT_CHANNEL, "public");
     else switching = false;
   } catch { toast("无法检查频道加密状态，请重新选择频道", "error"); }
 }
@@ -710,12 +711,12 @@ function connect(url) {
     const hello = await signOutbound({ type: "hello", nick, clientId: myClientId });
     await ready;
     if (socket !== ws || socket.readyState !== WebSocket.OPEN) return;
-    if (!switching && currentType === 'public' && currentChannel === 'general') hello.requestId = beginPage({stop: oldestId});
+    if (!switching && currentType === 'public' && currentChannel === DEFAULT_CHANNEL) hello.requestId = beginPage({stop: oldestId});
     else hello.skipHistory = true;
     socket.send(JSON.stringify(hello));
     online = true;
     if (switching) return;
-    if (currentType === "public" && currentChannel !== "general") socket.send(JSON.stringify({ type: "switch_channel", channel: currentChannel, requestId: beginPage({stop: oldestId}) }));
+    if (currentType === "public" && currentChannel !== DEFAULT_CHANNEL) socket.send(JSON.stringify({ type: "switch_channel", channel: currentChannel, requestId: beginPage({stop: oldestId}) }));
     flushOutbox();
     restoreFeedSubsFor(currentChannel);
     renderFeedList();
@@ -737,7 +738,7 @@ function connect(url) {
       else if (ws._challengeTimer) { clearTimeout(ws._challengeTimer); ws._challengeTimer = null; }
       return;
     }
-    const ch = m.channel === undefined ? "general" : m.channel;
+    const ch = m.channel === undefined ? DEFAULT_CHANNEL : m.channel;
     const active = !switching && currentType === "public" && ch === currentChannel;
     if (m.private || m.channelType === "private" || typeof ch !== "string" || ch.startsWith("priv:")) return;
     if (m.type === "channels") {
@@ -806,7 +807,7 @@ function connect(url) {
       knownChannels.delete(m.channel);
       initiatedDeletes.delete(m.channel);
       store.deleteChannel(m.channel);
-      if (currentType === "public" && currentChannel === m.channel) switchChannel("general", "public");
+      if (currentType === "public" && currentChannel === m.channel) switchChannel(DEFAULT_CHANNEL, "public");
       renderChannels();
       toast("频道 #" + m.channel + " 已删除", "success");
     }
@@ -832,7 +833,13 @@ function connect(url) {
     else if (m.type === 'denied' && m.action !== 'feed-probe') {
       const request = feedRequests.get(m.id);
       if (request?.channel === ch && request.kind === m.action) feedRequests.delete(m.id);
-      toast('没有权限执行此操作：' + m.action, 'error');
+      if (m.action === 'feed-subscribe' || m.action === 'feed-unsubscribe') {
+        const reason = m.code === 'feed-limit' ? '订阅数量已达上限，请先退订其他主题' :
+          m.code === 'feed-unavailable' ? '当前节点未开启订阅网关，请联系管理员' :
+          m.code === 'feed-rate' ? '订阅操作过于频繁，请稍后重试' :
+          m.code === 'feed-topic' ? '订阅主题过长或股票代码无效' : '当前节点未开放订阅权限，请联系管理员';
+        toast(reason, 'error');
+      } else toast('没有权限执行此操作：' + m.action, 'error');
     }
     else if (m.type === "feed-probe-result" || (m.type === "denied" && m.action === "feed-probe")) {
       if (!active || !pendingProbe || m.id !== pendingProbe.id || m.channel !== pendingProbe.channel) return;
@@ -972,7 +979,7 @@ function renderChannels() {
     b.className = "pick " + (c === currentChannel && currentType === "public" ? "active" : "");
     b.onclick = () => switchChannel(c, "public");
     wrap.appendChild(b);
-    if (c !== "general") {
+    if (c !== DEFAULT_CHANNEL) {
       const x = document.createElement("button");
       x.className = "delchan";
       x.textContent = "✕";
@@ -1045,7 +1052,7 @@ function confirmDeleteChannel(c, type) {
       persistPrivateChannels();
       store.deleteChannel(chanKeyFor("private", c));
       feedHistory.delete(chanKeyFor("private", c));
-      if (currentChannel === c && currentType === "private") switchChannel("general", "public");
+      if (currentChannel === c && currentType === "private") switchChannel(DEFAULT_CHANNEL, "public");
       renderChannels();
     });
     return;
@@ -1078,7 +1085,7 @@ function showInvite(inv) {
   });
 }
 async function switchChannel(c, type) {
-  if (!/^[a-zA-Z0-9_\-\u4e00-\u9fa5]{1,32}$/.test(c)) return;
+  if (!isValidChannel(c)) return;
   const origin = ++view;
   pendingPage = null;
   oldestId = latestId = undefined;
@@ -1152,7 +1159,7 @@ $("#channelNew").onclick = () => {
     confirmLabel: "创建",
     cancelLabel: "取消",
   }).then(async (name) => {
-    if (!name || !/^[a-zA-Z0-9_\-\u4e00-\u9fa5]{1,32}$/.test(name)) { if (name !== null) toast("频道名不合法", "error"); return; }
+    if (!isValidChannel(name)) { if (name !== null) toast("频道名不合法", "error"); return; }
     // 选择频道类型：公开（局域网可见）或纯私人（仅本机，不广播）
     const chType = await showModal({
       title: "频道类型",
@@ -1813,7 +1820,7 @@ function appendRichBody(parent, html) {
 const feedHistory = new Map();   // channel -> 已收到的 feed-news/feed-quote（内存保留，切回频道时重现）
 const newsColor = new Map();     // channel -> 下次新闻用哪种颜色（0/1交替）
 function feedHistoryKey(m) {
-  return m.channel || "general";
+  return m.channel || DEFAULT_CHANNEL;
 }
 function noteFeed(m) {
   const ch = feedHistoryKey(m);
@@ -1971,7 +1978,7 @@ function renderSysFeed(m) {
     return;
   }
   // 新闻：每条独立成一条 sys 消息，连续两条用不同颜色区分，标题不带下划线
-  const ch = m.channel || "general";
+  const ch = m.channel || DEFAULT_CHANNEL;
   const row = document.createElement("div");
   row.className = "msg sys feed-news " + nextNewsColor(ch);
   row.dataset.ts = String(newsTime(m) || 0); // 记录新闻时间，插入时据此对同类 feed-news 行保持时间序
@@ -2026,7 +2033,7 @@ function insertFeedRowInTimeOrder(box, row) {
   box.appendChild(row);
 }
 
-restoreFeedSubsFor("general");
+restoreFeedSubsFor(DEFAULT_CHANNEL);
 renderFeedList();
 // 仅公开推荐频道显示订阅栏
 $("#feedBar").classList.add("hidden");

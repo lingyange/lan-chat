@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { logEvent, errorCode } from './diagnostics.js';
 import { matchesAuthor, MAX_RECALL_PROOFS, recallCandidates } from './history.js';
 import { isValidChannel, isValidChat, isValidHistorySyncRequestBroadcast, isValidHistorySyncReplyBroadcast,
   isValidMessageId as validId, makeId, TTL_DEFAULT } from './message.js';
@@ -79,7 +80,7 @@ export function createHistorySync({ history, verify, send, notify, legacy = fals
     let changed;
     try { changed = history.merge(channel, messages); }
     catch (err) {
-      console.warn('[history] sync not committed:', err.code || err.name);
+      logEvent('history-sync-failed', { code: errorCode(err) }, 'warn');
       return false;
     }
     if (changed.length) notify(channel, changed, recheck);
