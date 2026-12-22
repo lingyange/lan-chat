@@ -261,6 +261,196 @@ test("模拟源保留：登录即可拉取模拟新闻，探测仍需管理权�
 const frame = (kind, id, src) => ({type:'broadcast', kind, id, src, channel:'general', ts:Date.now(), ttl:6, path:[],
   text:'question', nick:'user', reqId:id, feedType:'news', topic:'IT'});
 
+async function sharedFeed(t, feed, names = []) {
+  const dir = dirOf(t);
+  const user = createIdentity({dataDir:dir,nodeId:'owner'});
+  const peers = [];
+  const sockets = {};
+  for (const id of names) {
+    const server = new WebSocketServer({host:'127.0.0.1',port:0});
+    await once(server,'listening');
+    t.after(()=>{for (const ws of server.clients) ws.terminate(); server.close();});
+    server.on('headers', headers => headers.push('X-Lan-History: 2'));
+    server.on('connection', ws => {
+      sockets[id] = ws;
+      ws._frames = [];
+      ws.on('message', raw => ws._frames.push(JSON.parse(String(raw))));
+    });
+    peers.push({id,host:'127.0.0.1',port:server.address().port});
+  }
+  const {url} = await startNodeWith(t,{self:{id:'local',port:0},peers,
+    access:{gateway:[user.pubB64],peers:names},feed:{gateway:true,newsIntervalMs:60000,...feed}},dir);
+  async function reader(name, authorized=true) {
+    const ws = await connect(t,url);
+    await login(ws,authorized ? user : createIdentity({dataDir:dir,nodeId:name}),name,name);
+    return ws;
+  }
+  async function reverse(id) {
+    const ws = await connect(t,url);
+    const hello = await waitFor(sockets[id],m=>m.op==='hello','dial hello');
+    ws.send(JSON.stringify({type:'history-v2',src:id,op:'hello',challenge:'a'.repeat(32)}));
+    ws.send(JSON.stringify({type:'history-v2',src:id,op:'ready',challenge:hello.challenge}));
+    return ws;
+  }
+  const incoming = {};
+  for (const id of names) incoming[id] = await reverse(id);
+  return {reader,sockets,incoming,reverse};
+}
+
+async function requestFeed(ws, id, subscribe=true, fields={}) {
+  const kind = subscribe ? 'feed-subscribe' : 'feed-unsubscribe';
+  ws.send(JSON.stringify({...frame(kind,id,'browser'),...fields}));
+  assert.equal((await waitFor(ws,m=>m.id===id,id)).type,kind+'d');
+}
+
+const pause = ms => new Promise(resolve=>setTimeout(resolve,ms));
+
+for (const disconnect of [false,true]) test(`shared feed: local departure, reconnect and final close, disconnect=${disconnect}`, async t => {
+  let calls = 0;
+  const {reader} = await sharedFeed(t,{newsIntervalMs:40,sourceNews:async()=>[{title:String(++calls),link:'https://example.invalid/'}]});
+  const a = await reader('first'), b = await reader('second');
+  await requestFeed(a,'one');
+  await requestFeed(b,'two');
+  if (disconnect) {
+    a.close();
+    await once(a,'close');
+  } else {
+    await requestFeed(a,'leave',false);
+    await requestFeed(a,'again',false);
+  }
+  const before = calls;
+  await waitFor(b,m=>m.type==='feed-news' && Number(m.item.title)>before,'next batch',1200);
+  const next = await reader('second');
+  await requestFeed(next,'rejoin');
+  await waitFor(next,m=>m.type==='feed-news','reconnected');
+  next.close();
+  await once(next,'close');
+  await pause(60);
+  const stopped = calls;
+  await pause(120);
+  assert.equal(calls,stopped);
+});
+
+for (const feedType of ['news','stock']) test(`shared feed: discard stale ${feedType} on rejoin`, async t => {
+  const RealDate = Date;
+  t.mock.method(globalThis,'Date',class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [RealDate.UTC(2026,9,2,2,0)])); }
+    static now() { return RealDate.now(); }
+  });
+  const old = Promise.withResolvers();
+  let calls = 0;
+  const result = n => feedType==='news' ? [{title:String(n),link:'https://example.invalid/'}] : {price:n,ts:Date.now()};
+  const source = async()=> ++calls===1 ? old.promise : result(2);
+  const {reader} = await sharedFeed(t,{sourceNews:source,sourceStock:source});
+  const ws = await reader('reader');
+  const fields = {feedType,topic:'600000'};
+  await requestFeed(ws,'start',true,fields);
+  await requestFeed(ws,'stop',false,fields);
+  await requestFeed(ws,'restart',true,fields);
+  const value = m => m.quote?.price ?? Number(m.item?.title);
+  await waitFor(ws,m=>value(m)===2,'new result');
+  old.resolve(result(1));
+  await requestFeed(ws,'barrier',true,fields);
+  assert.equal(ws._frames.some(m=>value(m)===1),false);
+  assert.equal(calls,2);
+});
+
+test('shared feed: late peer receives unchanged news without another fetch', async t => {
+  const sourceNews = t.mock.fn(async()=>[{title:'fixed',link:'https://example.invalid/'}]);
+  const {incoming,sockets,reader} = await sharedFeed(t,{sourceNews},['peer']);
+  const ws = await reader('first');
+  await requestFeed(ws,'join');
+  const first = await waitFor(sockets.peer,m=>m.kind==='feed-news','initial broadcast');
+  incoming.peer.send(JSON.stringify(frame('feed-subscribe','late','peer')));
+  await waitFor(sockets.peer,m=>m.kind==='feed-news' && m.id!==first.id && m.item.title==='fixed','late news',1200);
+  assert.equal(sourceNews.mock.callCount(),1);
+});
+
+for (const disconnect of [false,true]) test(`shared feed: two neighbors retain delivery, disconnect=${disconnect}`, async t => {
+  let calls = 0;
+  const {incoming,sockets} = await sharedFeed(t,{newsIntervalMs:40,
+    sourceNews:async()=>[{title:String(++calls),link:'https://example.invalid/'}]},['left','right']);
+  const {left,right} = incoming;
+  left.send(JSON.stringify(frame('feed-subscribe','first','left')));
+  await waitFor(sockets.left,m=>m.kind==='feed-news','first batch');
+  right.send(JSON.stringify(frame('feed-subscribe','second','right')));
+  await waitFor(sockets.left,m=>m.id==='second','registered');
+  if (disconnect) {
+    left.close();
+    await once(left,'close');
+  } else {
+    left.send(JSON.stringify(frame('feed-unsubscribe','leave','left')));
+    await waitFor(sockets.right,m=>m.id==='leave','released');
+  }
+  const before = calls;
+  await waitFor(sockets.right,m=>m.kind==='feed-news' && Number(m.item.title)>before,'survivor',1200);
+  right.close();
+  await once(right,'close');
+  await pause(60);
+  const stopped = calls;
+  await pause(120);
+  assert.equal(calls,stopped);
+});
+
+test('shared feed: typed keys and channel ownership survive unrelated releases', async t => {
+  const {reader,sockets} = await sharedFeed(t,{gateway:false},['peer']);
+  const ws = await reader('reader');
+  const fields = {channel:'project',topic:'600000'};
+  await requestFeed(ws,'news',true,fields);
+  await requestFeed(ws,'stock',true,{...fields,feedType:'stock'});
+  await requestFeed(ws,'other',true,{...fields,channel:'other'});
+  await requestFeed(ws,'drop-stock',false,{...fields,feedType:'stock'});
+  await requestFeed(ws,'drop-other',false,{...fields,channel:'other'});
+  const send = (id,channel) => sockets.peer.send(JSON.stringify({...frame('feed-news',id,'peer'),...fields,channel,
+    item:{title:id,hash:id,link:'https://example.invalid/'}}));
+  send('ignored','other');
+  send('wanted','project');
+  await waitFor(ws,m=>m.item?.title==='wanted','retained news');
+  assert.deepEqual(ws._frames.filter(m=>m.item).map(m=>m.item.title),['wanted']);
+});
+
+test('shared feed: replaced peer survives late close and last local release', async t => {
+  let calls = 0;
+  const {reader,incoming,sockets,reverse} = await sharedFeed(t,{newsIntervalMs:40,
+    sourceNews:async()=>[{title:String(++calls),link:'https://example.invalid/'}]},['peer']);
+  const ws = await reader('reader');
+  await requestFeed(ws,'join');
+  const current = await reverse('peer');
+  current.send(JSON.stringify({...frame('feed-subscribe','remote','peer'),path:['peer']}));
+  await waitFor(sockets.peer,m=>m.kind==='feed-subscribe' && m.id!=='join','replacement verified');
+  incoming.peer.close();
+  await once(incoming.peer,'close');
+  await requestFeed(ws,'leave',false);
+  await waitFor(sockets.peer,m=>m.id==='leave','last local release');
+  const before = calls;
+  await waitFor(sockets.peer,m=>m.kind==='feed-news' && Number(m.item.title)>before,'remote demand');
+  sockets.peer.terminate();
+  await pause(80);
+  const stopped = calls;
+  await pause(120);
+  assert.equal(calls,stopped);
+});
+
+test('shared feed: only authorized first/last edges and verified replay', async t => {
+  const {reader,incoming,sockets,reverse} = await sharedFeed(t,{mockSources:true},['peer']);
+  const local = await reader('localonly',false), a = await reader('first'), b = await reader('second');
+  await requestFeed(local,'local');
+  await requestFeed(a,'absent',false);
+  await requestFeed(a,'one');
+  await requestFeed(a,'duplicate');
+  await requestFeed(b,'two');
+  await requestFeed(a,'leave',false);
+  const sent = () => sockets.peer._frames.filter(m=>['feed-subscribe','feed-unsubscribe'].includes(m.kind) && m.src==='local');
+  assert.deepEqual(sent().map(m=>m.id),['one']);
+  await reverse('peer');
+  await waitFor(sockets.peer,m=>m.kind==='feed-subscribe' && m.id!=='one','replay');
+  incoming.peer.close();
+  b.close();
+  await waitFor(sockets.peer,m=>m.kind==='feed-unsubscribe','automatic release');
+  assert.deepEqual(sent().map(m=>m.kind),['feed-subscribe','feed-subscribe','feed-unsubscribe']);
+  assert.equal(new Set(sent().map(m=>m.id)).size,3);
+});
+
 test('authenticated feed uses preset sources without AI or management rights', async t => {
   const dir = dirOf(t);
   const sourceNews = t.mock.fn(async topic => [{title:topic,link:'https://example.invalid/'}]);
@@ -384,6 +574,27 @@ test('local readers share preset results independently of gateway subscriptions'
     assert.equal((await waitFor(ws,m=>m.type==='feed-news',name,1500)).item.title,'preset');
   }
   assert.equal(sourceNews.mock.callCount(),2);
+});
+
+test('shared feed: real gateway restart restores an existing browser subscription', async t => {
+  const dir = dirOf(t);
+  const user = createIdentity({dataDir:dir,nodeId:'reader'});
+  const reservation = new Server().listen(0,'127.0.0.1');
+  await once(reservation,'listening');
+  const port = reservation.address().port;
+  await new Promise(resolve=>reservation.close(resolve));
+  const a = await startNodeWith(t,{self:{id:'a',port:0},peers:[{id:'b',host:'127.0.0.1',port}],
+    access:{gateway:[user.pubB64],peers:['b']}},join(dir,'a'));
+  const startGateway = title => startNodeWith(t,{self:{id:'b',port},peers:[{id:'a',host:'127.0.0.1',port:a.port}],
+    access:{peers:['a']},feed:{gateway:true,sourceNews:async()=>[{title,link:'https://example.invalid/'}]}},join(dir,'b'));
+  const ws = await connect(t,a.url);
+  await login(ws,user,'reader','reader');
+  await requestFeed(ws,'join');
+  const first = await startGateway('first');
+  await waitFor(ws,m=>m.item?.title==='first','first gateway');
+  first.node.close();
+  await startGateway('second');
+  await waitFor(ws,m=>m.item?.title==='second','reconnected gateway');
 });
 
 for (const [trusted,feedPolicy] of [[false],[true],[true,'disabled']]) test(`双节点删除与订阅实际投递，白名单=${trusted}, policy=${feedPolicy}`, { timeout: 15000 }, async (t) => {

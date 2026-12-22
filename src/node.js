@@ -332,7 +332,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     knownChannels.add(c);
     return true;
   }
-  const feedState = new Map(); // channel -> Set<`news:topic`|`stock:topic`>
+  const feedState = new Map(); // channel -> Map<feedType:topic, entry>
   const seenFeed = new Map();   // channel -> Set<hash>：网关内容去重（新闻 hash / 行情 tickerTs，按频道隔离）
   const channelFeeds = new Map(); // channel -> {newsUrl, newsParser}（个性化频道源覆盖，仅本节点本地，不广播）
 
@@ -546,6 +546,13 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     st.incoming = incoming;
     // Interest sent before the reverse challenge completed was not trusted.
     if (incoming) broadcastInterest();
+    if (incoming && configuredPeers.has(id) && access.allow('peer-gateway', id)) {
+      for (const subs of feedState.values()) {
+        for (const entry of subs.values()) {
+          if (entry.outbound.size) sendDirectPeer({id}, feedFrame(entry, 'feed-subscribe'));
+        }
+      }
+    }
     st.sync = createHistorySync({ history, verify: identity.verify, notify: notifySync, selfId: self.id, legacy: !st.modern,
       send: frame => sendDirectPeer({ id }, st.modern ? { type: 'history-v2', src: self.id, ...frame } : frame) });
     const channels = new Set(localChannels);
@@ -935,11 +942,11 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     },
     onFeedSubscribe: (m) => {
       if (m.src === self.id) return;
-      addFeed(m); feedGateway(m.channel);
+      updateFeed(m);
     },
     onFeedUnsubscribe: (m) => {
       if (m.src === self.id) return;
-      removeFeed(m);
+      updateFeed(m);
     },
     onFeedForwarded: (m) => {
       if (m.kind === "feed-news") {
@@ -951,11 +958,11 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
       const feed = m.kind === "feed-news"
         ? { type: "feed-news", channel: m.channel, topic: m.topic, item: m.item, ts: m.ts }
         : { type: "feed-quote", channel: m.channel, ticker: m.ticker, quote: m.quote, ts: m.ts };
-      const topic = m.kind === "feed-news" ? m.topic : String(m.ticker);
+      const key = m.kind === 'feed-news' ? `news:${m.topic}` : `stock:${m.ticker}`;
       for (const ws of browserSockets.values()) {
         // 推给所有显式订阅了该 feed 的浏览器（而不只是当前连接频道 == m.channel 的），
         // 否则订阅者身处其他频道时会因 _channel 过滤漏收 feed-news，noteFeed 无法记录，切回后无从重现。
-        if (ws._feeds && ws._feeds.has(m.channel) && ws._feeds.get(m.channel).has(topic)) sendBrowser(ws, feed);
+        if (ws._feeds?.get(m.channel)?.has(key)) sendBrowser(ws, feed);
       }
     },
     onAiReply: (m) => {
@@ -1033,21 +1040,66 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     }
   }
 
-  const addFeed = (m) => {
-    if (typeof m.channel !== "string" || typeof m.topic !== "string") return false;
-    const key = `${m.feedType}:${m.topic}`;
-    let s = feedState.get(m.channel);
-    if (!s) { s = new Set(); feedState.set(m.channel, s); }
-    const fresh = !s.has(key);
-    s.add(key);
-    return fresh; // 该频道首次出现该订阅 → 需即时补推当前批次，避免后来订阅者被内容去重饿死
-  };
-  const removeFeed = (m) => {
-    if (typeof m.channel !== "string" || typeof m.topic !== "string") return;
-    const key = `${m.feedType}:${m.topic}`;
-    const s = feedState.get(m.channel);
-    if (s) { s.delete(key); if (s.size === 0) feedState.delete(m.channel); }
-  };
+  function feedFrame({channel, feedType, topic}, kind) {
+    return {type:'broadcast', kind, channel, feedType, topic, src:self.id,
+      id:makeId(self.id), ts:Date.now(), ttl:TTL_DEFAULT, path:[]};
+  }
+
+  function releasePeerFeeds(src) {
+    for (const subs of feedState.values()) {
+      for (const entry of subs.values()) {
+        if (entry.peers.has(src)) updateFeed({...entry, src, kind:'feed-unsubscribe'});
+      }
+    }
+  }
+
+  function updateFeed(m, ws, gateway) {
+    const {channel, feedType, topic} = m;
+    const key = `${feedType}:${topic}`;
+    const subscribe = m.kind === 'feed-subscribe';
+    let subs = feedState.get(channel);
+    let entry = subs?.get(key);
+    const fresh = !entry;
+    if (fresh) {
+      if (!subscribe) return;
+      if (!subs) feedState.set(channel, subs = new Map());
+      entry = {channel, feedType, topic, readers:new Set(), outbound:new Set(), peers:new Set()};
+      subs.set(key, entry);
+    }
+    const {readers, outbound, peers} = entry;
+    if (!ws) {
+      if (subscribe) {
+        if (peers.has(m.src)) return;
+        peers.add(m.src);
+        for (const item of entry.news || []) {
+          sendDirectPeer({id:m.src}, {type:'broadcast', kind:'feed-news', channel, topic, item,
+            id:makeId(self.id), src:self.id, ts:Date.now(), ttl:0, path:[]});
+        }
+      } else peers.delete(m.src);
+    } else if (subscribe) {
+      ws._feeds ??= new Map();
+      if (!ws._feeds.has(channel)) ws._feeds.set(channel, new Map());
+      ws._feeds.get(channel).set(key, entry);
+      readers.add(ws);
+      // Only locally authorized readers can create upstream demand.
+      if (gateway && !outbound.has(ws)) {
+        outbound.add(ws);
+        if (outbound.size === 1) relay.incoming(m);
+      }
+    } else if (readers.delete(ws)) {
+      const registered = ws._feeds.get(channel);
+      registered.delete(key);
+      if (!registered.size) ws._feeds.delete(channel);
+      if (outbound.delete(ws) && !outbound.size) relay.incoming(m);
+    }
+    if (!readers.size && !peers.size) {
+      subs.delete(key);
+      if (!subs.size) {
+        feedState.delete(channel);
+        seenFeed.delete(channel);
+      }
+    } else if (fresh) feedGateway(channel);
+  }
 
   let mockN = 0;
   const mockNewsSource = async () => [{ title: `模拟新闻 ${++mockN}`, link: "https://example.com/n" + mockN, desc: `这是模拟新闻 ${mockN} 的内容摘要，用于本地无网演示可点击展开阅读的正文。`, pubDate: Date.now() }];
@@ -1123,14 +1175,18 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     // 某频道刚新增订阅（freshChannel）：清空该频道内容去重，使当前批次重新推送给新订阅者，
     // 否则后来加入者因旧批次 hash 已被缓存而收不到任何新闻（“后加入的不推送”）。
     if (typeof freshChannel === "string" && freshChannel) seenFeed.delete(freshChannel);
+    // Snapshot before awaiting: live Map iterators also visit re-created entries.
+    const cycle = new Map();
     let nSubs = 0;
-    for (const s of feedState.values()) nSubs += s.size;
-    if (nSubs > 0) logEvent("feed-cycle", { channels: feedState.size, subscriptions: nSubs });
     for (const [channel, subs] of feedState) {
-      for (const key of subs) {
-        const sep = key.indexOf(":");
-        const type = key.slice(0, sep);
-        const topic = key.slice(sep + 1);
+      cycle.set(channel, [...subs]);
+      nSubs += subs.size;
+    }
+    if (nSubs > 0) logEvent("feed-cycle", { channels: feedState.size, subscriptions: nSubs });
+    for (const [channel, subs] of cycle) {
+      for (const [key, entry] of subs) {
+        if (feedState.get(channel)?.get(key) !== entry) continue;
+        const {feedType:type, topic} = entry;
         if (type === "news") {
           const ov = channelFeeds.get(channel);
           let items;
@@ -1140,21 +1196,27 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
           } else {
             items = await Promise.resolve(sourceNews(topic)).catch(() => []);
           }
+          if (feedState.get(channel)?.get(key) !== entry) continue;
           logEvent("feed-news", { count: items.length });
+          const batch = new Map();
           for (const it of items || []) {
             if (!it || typeof it.title !== "string" || it.title.length === 0) continue;
             const hash = typeof it.hash === "string" && it.hash ? it.hash : sha256(Buffer.from(it.title + "|" + it.link));
             let chSeen = seenFeed.get(channel);
             if (!chSeen) { chSeen = new Set(); seenFeed.set(channel, chSeen); }
+            const item = { title: it.title, link: it.link, pubDate: it.pubDate, hash, desc: typeof it.desc === "string" ? it.desc : "" };
+            if (batch.size < 30) batch.set(hash, item);
             if (chSeen.has(hash)) { logEvent("feed-duplicate"); continue; }
             chSeen.add(hash);
-            const frame = { type: "broadcast", kind: "feed-news", channel, topic, item: { title: it.title, link: it.link, pubDate: it.pubDate, hash, desc: typeof it.desc === "string" ? it.desc : "" }, id: makeId(self.id), src: self.id, ts: Date.now(), ttl: TTL_DEFAULT, path: [] };
+            const frame = { type: "broadcast", kind: "feed-news", channel, topic, item, id: makeId(self.id), src: self.id, ts: Date.now(), ttl: TTL_DEFAULT, path: [] };
             relay.incoming(frame);
             logEvent("feed-news", { count: 1 });
           }
+          if (batch.size) entry.news = [...batch.values()];
         } else {
           if (!isTradingTime()) continue; // 非交易日/交易时段不拉取、不广播行情
           const q = await Promise.resolve(sourceStock(topic)).catch(() => null);
+          if (feedState.get(channel)?.get(key) !== entry) continue;
           if (q && Number.isInteger(q.ts) && Number.isFinite(q.price)) {
             const frame = { type: "broadcast", kind: "feed-quote", channel, ticker: topic, quote: { price: q.price, chg: q.chg, pct: q.pct, ts: q.ts }, id: makeId(self.id), src: self.id, ts: Date.now(), ttl: TTL_DEFAULT, path: [] };
             relay.incoming(frame);
@@ -1220,6 +1282,8 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
         if (isValidCountBroadcast(m) || isValidRenameBroadcast(m) || isValidPresenceBroadcast(m) || isValidFileMetaBroadcast(m) || isValidFilePartBroadcast(m) || isValidFileRequestBroadcast(m) || isValidFileCancelBroadcast(m) || isValidReadBroadcast(m) || isValidChannelAnnounceBroadcast(m) || isValidChannelInterestBroadcast(m) || isValidVersionUpdateBroadcast(m)) relay.incoming(m, n.id);
       };
       const retry = () => {
+        if (peerSockets.get(n.id) !== state || state.sock !== sock) return;
+        releasePeerFeeds(n.id);
         state.sync?.close();
         state.sync = state.incoming = state.challenge = null;
         if (state.stopped) return;
@@ -1581,25 +1645,19 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
           leaveFeed(ws, id);
           return sendBrowser(ws, feed);
         }
-        // 登记该浏览器对 (channel, topic) 的订阅，供 onFeedForwarded 按订阅匹配投递（而非仅按当前频道）
-        if (!ws._feeds) ws._feeds = new Map();
-        let perChannel = ws._feeds.get(m.channel);
-        if (!perChannel) { perChannel = new Set(); ws._feeds.set(m.channel, perChannel); }
-        if (m.kind === "feed-subscribe") perChannel.add(m.topic);
-        else { perChannel.delete(m.topic); if (perChannel.size === 0) ws._feeds.delete(m.channel); }
-        const fresh = subscribe && addFeed(m);
-        if (!subscribe) removeFeed(m);
         sendBrowser(ws, feed);
-        // Local-only subscriptions must not trigger a remote gateway fetch.
-        if (gateway) relay.incoming(m);
-        if (fresh) feedGateway(m.channel);
+        updateFeed(m, ws, gateway);
         return;
       }
     });
     function unregister() {
       for (const id of ws._localFeeds || []) leaveFeed(ws, id);
+      for (const subs of ws._feeds?.values() || []) {
+        for (const entry of subs.values()) updateFeed(feedFrame(entry, 'feed-unsubscribe'), ws);
+      }
       ws._challenge = null;
-      for (const st of peerSockets.values()) if (st.incoming === ws) {
+      for (const [id, st] of peerSockets) if (st.incoming === ws) {
+        releasePeerFeeds(id);
         st.sync?.close();
         st.incoming = null;
         st.sync = null;
