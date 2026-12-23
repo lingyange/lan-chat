@@ -55,6 +55,24 @@ test("独立动作需各自授权：admin 不能代替 gateway，反之亦然", 
   assert.equal(gateway.allow("chat-at-ai", PUB_A), false);
 });
 
+test("feedAdmin 仅授予新闻源管理，兼容 admin 且不依赖 gateway", () => {
+  const editor = createAccess({ access: { feedAdmin: [PUB_A], gateway: [PUB_B] } });
+  for (const action of ["feed-probe", "channel-feeds-set", "channel-feeds-reset"]) {
+    assert.equal(editor.allow(action, PUB_A), true, action);
+    assert.equal(editor.allow(action, PUB_B), false, action);
+    for (const feedAdmin of [[], PUB_B, ["invalid"], [PUB_A]]) {
+      const access = createAccess({ access: { admin: [PUB_A], feedAdmin } });
+      assert.equal(access.allow(action, PUB_A), true);
+      assert.equal(access.allow(action, PUB_B), false);
+      assert.equal(access.allow(action, "invalid"), false);
+    }
+  }
+  for (const action of ["admin", "channel-delete-propose", "channel-delete-agree", "gateway",
+    "feed-subscribe", "feed-unsubscribe", "chat-at-ai", "peer-admin", "peer-gateway"]) {
+    assert.equal(editor.allow(action, PUB_A), false, action);
+  }
+});
+
 test("公钥白名单只接受规范 32 字节 base64，不读浏览器自报字段", () => {
   const bad = ["", "abc", Buffer.alloc(16).toString("base64"), PUB_A.slice(0, -1), 123, null, { pub: PUB_A }];
   const a = createAccess({ access: { admin: [PUB_A], gateway: [PUB_B], peers: ["node-a"], partial: [PUB_A, ...bad] } });
@@ -176,6 +194,40 @@ test("浏览器授权接线：默认拒绝删除、网关配置与真实探测�
   assert.equal(deniedProbe.id, "p1");
   assert.equal(fetch.mock.callCount(), 0);
   assert.equal(a._frames.slice(beforeProbe).some((m) => m.type === "feed-probe-result" && m.ok), false, "无授权的探测不得抓取");
+});
+
+test("feedAdmin 浏览器可保存、测试和重置，gateway 用户不可代替", { timeout: 15000 }, async (t) => {
+  const dir = dirOf(t);
+  const editor = createIdentity({ dataDir: dir, nodeId: "editor" });
+  const reader = createIdentity({ dataDir: dir, nodeId: "reader" });
+  const fetch = t.mock.method(globalThis, "fetch", async () =>
+    new Response("<rss><channel><item><title>fixture</title><link>https://example.invalid/</link></item></channel></rss>"));
+  const { url } = await startNodeWith(t, {
+    self: { id: "feed-admin", port: 0, host: "127.0.0.1" }, peers: [],
+    feed: { gateway: true, mockSources: false },
+    access: { feedAdmin: [editor.pubB64], gateway: [reader.pubB64] },
+  }, dir);
+  const a = await connect(t, url);
+  const b = await connect(t, url);
+  await login(a, editor, "editor", "editor");
+  await login(b, reader, "reader", "reader");
+  const source = "https://example.invalid/rss";
+  function request(ws, type, newsUrl = source) {
+    ws.send(JSON.stringify({ type, id: type, channel: "general", newsUrl, newsParser: "rss" }));
+    return waitFor(ws, m => m.id === type, type);
+  }
+  assert.equal((await request(a, "channel-feeds-set")).ok, true);
+  for (const type of ["channel-feeds-set", "feed-probe", "channel-feeds-reset"]) {
+    assert.equal((await request(b, type, "https://example.invalid/other")).type, "denied");
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+  b.send(JSON.stringify(frame("feed-subscribe", "read", "reader")));
+  await waitFor(b, m => m.type === "feed-news", "original channel source");
+  assert.equal(String(fetch.mock.calls[0].arguments[0]), source);
+  assert.deepEqual((await request(a, "feed-probe")).titles, ["fixture"]);
+  const reset = await request(a, "channel-feeds-reset");
+  assert.equal(reset.ok, true);
+  assert.equal(reset.reset, true);
 });
 
 test("浏览器授权接线：白名单公钥允许删除、网关配置与探测", { timeout: 15000 }, async (t) => {

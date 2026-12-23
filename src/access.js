@@ -17,8 +17,10 @@ export function createAccess(cfg) {
   }
   function allow(action, id) {
     if (typeof action !== "string" || !action) return false;
-    if (action === "admin" || action === "channel-delete-propose" || action === "channel-delete-agree" ||
-        action === "channel-feeds-set" || action === "channel-feeds-reset" || action === "feed-probe") {
+    if (action === "channel-feeds-set" || action === "channel-feeds-reset" || action === "feed-probe") {
+      return actions.admin?.has(id) || actions.feedAdmin?.has(id) || false;
+    }
+    if (action === "admin" || action === "channel-delete-propose" || action === "channel-delete-agree") {
       return actions.admin?.has(id) ?? false;
     }
     if (action === "gateway" || action === "chat-at-ai" || action === "feed-subscribe" || action === "feed-unsubscribe") {

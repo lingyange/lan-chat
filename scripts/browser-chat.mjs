@@ -181,11 +181,13 @@ async function openPage({ call, frames, received }, { id, port }, browserContext
 }
 
 async function checkLayout({ cmd, evaluate }) {
+  await cmd('Page.bringToFront');
   try {
-    for (const [width, height] of [[1280, 800], [375, 667], [320, 568]]) {
+    for (const [width, height] of [[1280, 800], [390, 844], [375, 667], [320, 568]]) {
       const mobile = width < 768;
       await cmd('Emulation.setDeviceMetricsOverride', { width, height, mobile, deviceScaleFactor: 1 });
-      await evaluate(`(() => {
+      await cmd('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: width === 320 ? 'reduce' : 'no-preference' }] });
+      await evaluate(`(async () => {
         const get = id => document.getElementById(id);
         const check = (ok, label) => { if (!ok) throw Error('${width}px: ' + label); };
         const visible = el => {
@@ -199,6 +201,20 @@ async function checkLayout({ cmd, evaluate }) {
         check(innerWidth === ${width} && document.documentElement.scrollWidth <= innerWidth, 'viewport overflow');
         for (const id of ['input', 'send', 'channelNew', 'myNick', 'conn', 'online']) visible(get(id));
         visible(list.querySelector('.pick.active'));
+        const toggle = get('toolsToggle');
+        const tools = document.querySelector('.toolbar');
+        const settle = () => Promise.all(tools.getAnimations().map(a => a.finished));
+        const folded = () => check(!tools.offsetHeight && getComputedStyle(tools).visibility === 'hidden', 'tools not folded');
+        if (${mobile}) {
+          await settle();
+          folded();
+          visible(toggle);
+          toggle.click();
+          check((tools.getAnimations().length > 0) === ${width !== 320}, 'motion preference');
+          await settle();
+          check(toggle.ariaExpanded === 'true' && tools.getBoundingClientRect().top >= get('send').getBoundingClientRect().bottom, 'tools below composer');
+          check(get('fileBtn').offsetTop === get('emojiBtn').offsetTop && get('imgBtn').offsetTop > get('fileBtn').offsetTop, 'tool rows');
+        } else check(!toggle?.offsetWidth, 'desktop toggle');
         for (const id of ['favToggle', 'emojiBtn', 'fileBtn', 'imgBtn', 'shotBtn', 'colorBtn']) {
           visible(get(id));
           check(get(id).getAttribute('aria-label')?.trim(), id + ' accessible label');
@@ -254,7 +270,20 @@ async function checkLayout({ cmd, evaluate }) {
         for (const [button, panel] of [['emojiBtn', 'emojiPanel'], ['favToggle', 'favPanel'], ['colorBtn', 'colorPanel']]) {
           get(button).click();
           visible(get(panel));
-          if (panel === 'emojiPanel') visible(get('emojiTabCustom'));
+          visible(get('input'));
+          visible(get('send'));
+          if (panel === 'emojiPanel') {
+            visible(get('emojiTabCustom'));
+            const emoji = get('emojiGridDef').firstElementChild;
+            const input = get('input');
+            const draft = input.value;
+            input.value = '';
+            emoji.click();
+            visible(emoji);
+            emoji.click();
+            check(input.value === emoji.textContent.repeat(2), 'continuous emoji insertion');
+            input.value = draft;
+          }
           if (panel === 'colorPanel') visible(get('bgClearBtn'));
           check(document.documentElement.scrollWidth <= innerWidth, panel + ' overflow');
           get(button).click();
@@ -262,10 +291,65 @@ async function checkLayout({ cmd, evaluate }) {
           visible(get('input'));
           visible(get('send'));
         }
+        if (${mobile}) {
+          get('emojiBtn').click();
+          get('input').focus();
+          await settle();
+          folded();
+          toggle.click();
+          await settle();
+          check(!get('emojiPanel').getClientRects().length, 'stale popup');
+          get('messages').click();
+          await settle();
+          folded();
+        }
+        const message = document.querySelector('#messages .chat-text');
+        const menu = get('ctxMenu');
+        const point = { bubbles: true, cancelable: true, clientX: innerWidth - 2, clientY: innerHeight - 2 };
+        if (${mobile}) {
+          const touch = (type, clientX = 90) => message.dispatchEvent(new PointerEvent(type, {
+            ...point, clientX, pointerType: 'touch', pointerId: 1, isPrimary: true
+          }));
+          touch('pointerdown');
+          touch('pointermove', 130);
+          await new Promise(resolve => setTimeout(resolve, 600));
+          check(!menu.offsetWidth, 'drag opened menu');
+          touch('pointerup');
+          toggle.click();
+          await settle();
+          touch('pointerdown');
+          await new Promise(resolve => setTimeout(resolve, 600));
+          touch('pointerup');
+          message.dispatchEvent(new MouseEvent('click', point));
+        } else message.dispatchEvent(new MouseEvent('contextmenu', point));
+        visible(menu);
+        visible(get('ctxFav'));
+        visible(get('ctxCopy'));
+        get('ctxSelect').click();
+        visible(get('cancelSelect'));
+        check(get('selectionCount').textContent.includes('1') && !get('input').offsetWidth, 'initial selection');
+        message.click();
+        check(get('copySelected').disabled, 'empty selection');
+        get('cancelSelect').click();
+        visible(get('input'));
+        const file = document.createElement('div');
+        file.className = 'msg';
+        file.dataset.fileKey = 'test-file-key';
+        get('messages').append(file);
+        jumpToMessage(file.dataset.fileKey);
+        const jumped = file.classList.contains('msg-jump');
+        file.remove();
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+        try { await copyText('one\\ntwo'); } finally { delete navigator.clipboard; }
+        const fallback = document.querySelector('dialog[open] textarea');
+        check(jumped && fallback?.value === 'one\\ntwo', 'file jump=' + jumped + ', manual copy=' + !!fallback);
+        fallback.closest('dialog').querySelector('button').click();
+        if (${mobile}) { await settle(); folded(); }
       })()`);
       console.log('PASS layout', width, height);
     }
   } finally {
+    await cmd('Emulation.setEmulatedMedia', { features: [] });
     await cmd('Emulation.clearDeviceMetricsOverride');
   }
 }
@@ -579,8 +663,14 @@ async function run(files = false, mode, topology, cleanup) {
     await delivered('remove');
     for (const page of pages) assert.equal((await page.rows()).find(r => r.text === 'remove').target, queued);
     const removed = (await c.rows()).find(r => r.text === 'remove').id;
+    await a.menu('remove', 'Select');
+    await a.evaluate(`document.querySelector('#messages .chat-text').click()`);
+    await a.wait(`document.querySelector('#selectionCount').textContent.includes('2')`);
     await c.menu('remove', 'Recall');
     await everyone(p => until(p.id + ' recall', async () => (await p.rows()).some(r => r.id === removed && r.recalled)));
+    await a.wait(`document.querySelector('#selectionCount').textContent.includes('1')`);
+    await a.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}))`);
+    await a.wait(`document.querySelector('#input').offsetWidth > 0`);
     console.log('PASS recall');
     const ids = (await a.rows()).map(r => r.id).sort();
     assert.equal(ids.length, 4);
@@ -729,6 +819,18 @@ async function run(files = false, mode, topology, cleanup) {
     assert.deepEqual(reader.frames().slice(reconnectStart).filter(m => ['hello', 'switch_channel'].includes(m.type))
       .map(m => m.type), ['hello', 'switch_channel']);
     console.log('PASS shared channel validation + private isolation + public reconnect');
+    assert(await reader.evaluate(`(async () => {
+      const row = document.createElement('div');
+      row.className = 'msg';
+      row.dataset.id = 'backfill-stale';
+      document.querySelector('#messages').append(row);
+      row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+      document.querySelector('#ctxSelect').click();
+      initialBackfill = new Set([row.dataset.id]);
+      pendingPage = { requestId: 100001 };
+      await receivePage({ requestId: 100001, messages: [{ id: 'replacement', text: 'new', ts: Date.now() }] }, '123');
+      return !row.isConnected && document.querySelector('#copySelected').disabled;
+    })()`), 'removed backfill remains selected');
   } catch (error) {
     if (!interrupted) throw error;
     console.error('Interrupted:', interrupted);

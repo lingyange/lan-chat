@@ -274,6 +274,7 @@ function recallMessage(msgId, channel) {
   if (currentType !== "public" || currentChannel !== ch) return;
   const row = findMsgEl(msgId);
   if (row) {
+    clearRowActions(row);
     const c = row.querySelector(".content");
     if (c) c.innerHTML = '<span class="recalled">此消息已撤回</span>';
   }
@@ -284,6 +285,7 @@ function tsCmp(a, b) {
 }
 
 async function renderChannelFromStore(ch) {
+  resetMessageActions();
   const origin = view;
   seen.clear();
   receiptEls.clear();
@@ -443,6 +445,7 @@ function renderFile(m, before) {
   row.className = "msg " + (isImage ? "img" : "file");
   row.dataset.fileKey = key;
   row.dataset.fileId = m.fileId;
+  if (m.nick) row.dataset.nick = m.nick;
   if (m.clientId) row.dataset.clientid = m.clientId;
   if (m.clientId && m.clientId === myClientId) row.classList.add("own");
   const isOwn = m.clientId === myClientId;
@@ -482,12 +485,7 @@ function refreshNickNames(clientId) {
 }
 
 function jumpToMessage(id) {
-  // 引用的 id 可能来自任意对端，禁止拼入 CSS 选择器；遍历消息行按 data-id 属性等值匹配
-  let target = null;
-  const rows = document.querySelectorAll("#messages .msg");
-  for (const row of rows) {
-    if (row.dataset.id === String(id)) { target = row; break; }
-  }
+  const target = findMsgEl(id);
   if (!target) { toast("引用的消息不存在或不在当前会话", "info"); return; }
   target.scrollIntoView({ behavior: "smooth", block: "center" });
   target.classList.add("msg-jump");
@@ -511,6 +509,10 @@ function toggleFav(m) {
 function renderFavPanel(list, status = {}) {
   favIds.clear();
   list.forEach((m) => favIds.add(m.id));
+  for (const row of $("#messages").children) {
+    const star = row.querySelector('.fav');
+    if (star) star.textContent = favIds.has(row.dataset.id) ? '★' : '☆';
+  }
   const box = $("#favList");
   box.innerHTML = "";
   const notice = document.createElement("div");
@@ -629,7 +631,11 @@ async function receivePage(m, channel) {
     for (const id of initialBackfill) {
       if (keep.has(id)) continue;
       initialBackfill.delete(id);
-      findMsgEl(id)?.remove();
+      const row = findMsgEl(id);
+      if (row) {
+        clearRowActions(row);
+        row.remove();
+      }
       seen.delete(id);
     }
   }
@@ -964,7 +970,10 @@ $("#myNick").onclick = () => {
   });
 };
 
-$("#send").onclick = send;
+$("#send").onclick = () => {
+  closeTools();
+  return send();
+};
 $("#input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
 
 function renderChannels() {
@@ -1101,8 +1110,7 @@ async function switchChannel(c, type) {
   currentType = type === "private" ? "private" : (type === "public" ? "public" : (isPrivateChannel(c) ? "private" : "public"));
   const key = chanKey();
   clearPendingQuote();
-  ctxMenu.classList.add("hidden");
-  ctxMenu._onQuote = ctxMenu._onEmoji = ctxMenu._onRecall = null;
+  resetMessageActions();
   $("#messages").textContent = "";
   $("#favPanel").classList.add("hidden");
   closeFeedConfigModal();
@@ -1273,8 +1281,86 @@ function setPendingQuote(q) {
   $("#input").focus();
 }
 
-// 右键菜单：引用/回复
+// 右键和长按共用当前消息；选择只在当前视图内有效。
 const ctxMenu = $("#ctxMenu");
+const selectedRows = new Set();
+let menuRow = null, selecting = false, press = null, heldRow = null;
+function hideMenu() {
+  ctxMenu.classList.add('hidden');
+  ctxMenu._onQuote = ctxMenu._onEmoji = ctxMenu._onRecall = null;
+  menuRow = null;
+}
+function cancelPress() {
+  if (press) clearTimeout(press.timer);
+  press = null;
+}
+function resetMessageActions() {
+  cancelPress();
+  heldRow = null;
+  hideMenu();
+  if (!selecting) return;
+  selecting = false;
+  for (const row of selectedRows) row.classList.remove('selected');
+  selectedRows.clear();
+  $('#messages').classList.remove('selecting');
+  $('#selectionBar').classList.add('hidden');
+}
+function clearRowActions(row) {
+  if (menuRow === row) hideMenu();
+  if (heldRow === row) heldRow = null;
+  if (selectedRows.delete(row)) {
+    row.classList.remove('selected');
+    updateSelection();
+  }
+}
+function updateSelection() {
+  $('#selectionCount').textContent = `已选 ${selectedRows.size} 条`;
+  $('#copySelected').disabled = !selectedRows.size;
+}
+function toggleRow(row) {
+  if (!selectedRows.delete(row)) selectedRows.add(row);
+  row.classList.toggle('selected', selectedRows.has(row));
+  updateSelection();
+}
+function messageText(row) {
+  return row.querySelector('.chat-text')?.textContent ?? row.querySelector('img')?.alt ?? row.querySelector('.content')?.textContent ?? '';
+}
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('已复制', 'info');
+  } catch {
+    const dialog = $('#manualCopy');
+    const field = dialog.querySelector('textarea');
+    field.value = text;
+    dialog.showModal();
+    field.select();
+    dialog.onclose = () => { field.value = ''; };
+  }
+}
+$('#cancelSelect').onclick = resetMessageActions;
+$('#copySelected').onclick = () => {
+  const rows = [...$('#messages').children].filter(row => selectedRows.has(row));
+  if (rows.length) copyText(rows.map(messageText).join('\n'));
+};
+$('#ctxSelect').onclick = () => {
+  const row = menuRow;
+  hideMenu();
+  closeTools();
+  $('#input').blur();
+  selecting = true;
+  $('#messages').classList.add('selecting');
+  $('#selectionBar').classList.remove('hidden');
+  toggleRow(row);
+};
+$('#ctxCopy').onclick = () => {
+  copyText(messageText(menuRow));
+  hideMenu();
+};
+$('#ctxFav').onclick = () => {
+  menuRow.querySelector('.fav')?.click();
+  hideMenu();
+};
 function showCtxMenu(x, y, onQuote, onEmoji, onRecall) {
   ctxMenu._onQuote = onQuote;
   ctxMenu._onEmoji = onEmoji || null;
@@ -1284,8 +1370,8 @@ function showCtxMenu(x, y, onQuote, onEmoji, onRecall) {
   const recallBtn = $("#ctxRecall");
   recallBtn.classList.toggle("hidden", !onRecall);
   ctxMenu.classList.remove("hidden");
-  ctxMenu.style.left = x + "px";
-  ctxMenu.style.top = y + "px";
+  ctxMenu.style.left = Math.max(8, Math.min(x, window.innerWidth - ctxMenu.offsetWidth - 8)) + 'px';
+  ctxMenu.style.top = Math.max(8, Math.min(y, window.innerHeight - ctxMenu.offsetHeight - 8)) + 'px';
 }
 function showVersionUpdate(m) {
   const btn = document.getElementById("vUpdate");
@@ -1305,29 +1391,67 @@ function showVersionUpdate(m) {
 $("#ctxQuote").onclick = (e) => {
   e.stopPropagation();
   const cb = ctxMenu._onQuote;
-  ctxMenu.classList.add("hidden");
+  hideMenu();
   if (cb) cb();
 };
 $("#ctxEmoji").onclick = (e) => {
   e.stopPropagation();
   const cb = ctxMenu._onEmoji;
-  ctxMenu.classList.add("hidden");
+  hideMenu();
   if (cb) cb();
 };
 $("#ctxRecall").onclick = (e) => {
   e.stopPropagation();
   const cb = ctxMenu._onRecall;
-  ctxMenu.classList.add("hidden");
+  hideMenu();
   if (cb) cb();
 };
 document.addEventListener("click", (e) => {
-  if (!ctxMenu.classList.contains("hidden") && !e.target.closest("#ctxMenu")) ctxMenu.classList.add("hidden");
+  if (menuRow && !e.target.closest('#ctxMenu')) hideMenu();
 });
-document.addEventListener("contextmenu", (e) => {
-  const msgRow = e.target.closest(".msg[data-id]");
-  const newsRow = e.target.closest(".feed-news");
-  if (!msgRow && !newsRow) return;
+const actionRows = '.msg[data-id], .msg[data-file-key], .feed-news';
+$('#messages').addEventListener('click', e => {
+  const row = e.target.closest(actionRows);
+  if (!row || (!selecting && row !== heldRow)) return;
   e.preventDefault();
+  e.stopImmediatePropagation();
+  if (selecting && !row.matches('.feed-news') && !row.querySelector('.recalled')) toggleRow(row);
+  heldRow = null;
+}, true);
+document.addEventListener('pointerdown', e => {
+  cancelPress();
+  heldRow = null;
+  if (selecting || e.pointerType !== 'touch' || !e.isPrimary) return;
+  const row = e.target.closest(actionRows);
+  if (!row) return;
+  press = { x: e.clientX, y: e.clientY, timer: setTimeout(() => {
+    press = null;
+    if (!row.isConnected || row.querySelector('.recalled')) return;
+    heldRow = row;
+    openMessageMenu(e);
+  }, 500) };
+});
+document.addEventListener('pointermove', e => {
+  if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 10) cancelPress();
+});
+for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, cancelPress);
+$('#messages').addEventListener('scroll', () => { cancelPress(); hideMenu(); });
+document.addEventListener("contextmenu", (e) => {
+  if (!e.target.closest(actionRows)) return;
+  e.preventDefault();
+  if (selecting || e.pointerType === 'touch' || heldRow) return;
+  openMessageMenu(e);
+});
+function openMessageMenu(e) {
+  const msgRow = e.target.closest(".msg[data-id], .msg[data-file-key]");
+  const newsRow = e.target.closest(".feed-news");
+  hideMenu();
+  if (msgRow?.querySelector('.recalled')) return;
+  menuRow = newsRow || msgRow;
+  $('#ctxSelect').classList.toggle('hidden', !!newsRow);
+  $('#ctxCopy').classList.toggle('hidden', !!newsRow);
+  $('#ctxFav').classList.toggle('hidden', !msgRow?.querySelector('.fav') || !publicReady());
+  $('#ctxFav').textContent = favIds.has(msgRow?.dataset.id) ? '取消收藏' : '收藏';
   const x = e.clientX;
   const y = e.clientY;
   if (newsRow) {
@@ -1336,11 +1460,10 @@ document.addEventListener("contextmenu", (e) => {
     const link = (t && t.getAttribute && t.getAttribute("href")) || "";
     showCtxMenu(x, y, () => setPendingQuote({ kind: "news", id: "", nick: "sys", text: title, link: link && link !== "#" ? link : "" }));
   } else {
-    const id = msgRow.dataset.id;
+    const id = msgRow.dataset.id || msgRow.dataset.fileKey;
     const nick = displayNick(msgRow.dataset.clientid, msgRow.dataset.nick || "");
     const srcTs = msgRow.dataset.ts ? Number(msgRow.dataset.ts) : null;
-    const contentEl = msgRow.querySelector(".chat-text") || msgRow.querySelector(".content");
-    const text = contentEl ? contentEl.textContent : "";
+    const text = messageText(msgRow);
     // 图片消息才允许“收藏为自定义表情”：从文件地址取回 Blob
     let onEmoji = null;
     if (msgRow.classList.contains("img")) {
@@ -1376,7 +1499,7 @@ document.addEventListener("contextmenu", (e) => {
       : null;
     showCtxMenu(x, y, () => setPendingQuote({ kind: "chat", id, nick, text, ts: srcTs }), onEmoji, onRecall);
   }
-});
+}
 
 $("#quoteCancel").onclick = clearPendingQuote;
 
@@ -2038,8 +2161,24 @@ renderFeedList();
 // 仅公开推荐频道显示订阅栏
 $("#feedBar").classList.add("hidden");
 
+const toolsToggle = $("#toolsToggle");
+const panels = [["emojiPanel", "emojiBtn"], ["favPanel", "favToggle"], ["colorPanel", "colorBtn"]];
+function closeTools() {
+  toolsToggle.ariaExpanded = "false";
+  for (const [id] of panels) $("#" + id).classList.add("hidden");
+}
+toolsToggle.onclick = () => {
+  if (toolsToggle.ariaExpanded === "true") return closeTools();
+  $("#input").blur();
+  toolsToggle.ariaExpanded = "true";
+};
+$("#input").addEventListener("focus", () => {
+  if (toolsToggle.ariaExpanded === "true") closeTools();
+});
+$("#messages").addEventListener("click", closeTools, true);
+window.matchMedia?.("(max-width: 767px)").addEventListener("change", closeTools);
+
 document.addEventListener("click", (e) => {
-  const panels = [["emojiPanel", "emojiBtn"], ["favPanel", "favToggle"], ["colorPanel", "colorBtn"]];
   panels.forEach(([pn, btn]) => {
     const p = $("#" + pn);
     if (p.classList.contains("hidden")) return;
@@ -2048,7 +2187,8 @@ document.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
-  ["emojiPanel", "favPanel", "colorPanel"].forEach((pn) => $("#" + pn).classList.add("hidden"));
+  resetMessageActions();
+  closeTools();
 });
 $("#colorBtn").onclick = () => $("#colorPanel").classList.toggle("hidden");
 function toggleEmojiPanel() {
@@ -2065,7 +2205,7 @@ EMOJIS.forEach((e) => {
 });
 function insertEmoji(e) {
   const el = $("#input");
-  el.focus();
+  if (toolsToggle.ariaExpanded !== "true") el.focus();
   el.setRangeText(e, el.selectionStart, el.selectionEnd, "end");
 }
 
