@@ -28,6 +28,10 @@ import { createAccess } from "./access.js";
 import { logEvent, errorCode } from "./diagnostics.js";
 
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+const dmAssets = new Map([
+  ['index.mjs', 'text/javascript'], ['pkg/matrix_sdk_crypto_wasm_bg.js', 'text/javascript'],
+  ['pkg/matrix_sdk_crypto_wasm_bg.wasm', 'application/wasm'], ['LICENSE', 'text/plain'],
+]);
 const COUNT_INTERVAL_MS = 2000;
 const OFFLINE_TIME_MS = 5000;
 const FILE_TTL_MS = 7 * 24 * 3600 * 1000;
@@ -1313,6 +1317,17 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
 
   const handler = (req, res) => {
     const url = (req.url === "/" ? "/index.html" : req.url).split("?")[0];
+
+    if (url.startsWith('/dm-sdk/')) {
+      const name = url.slice('/dm-sdk/'.length);
+      if (!tlsOpts || !dmAssets.has(name)) return res.writeHead(404).end();
+      const asset = new URL('../node_modules/@matrix-org/matrix-sdk-crypto-wasm/' + name, import.meta.url);
+      createReadStream(asset)
+        .on('error', () => { if (!res.headersSent) res.writeHead(404); res.end(); })
+        .once('open', () => res.writeHead(200, { 'Content-Type': dmAssets.get(name) }))
+        .pipe(res);
+      return;
+    }
 
     if (url.startsWith("/file/")) {
       const fileId = url.slice("/file/".length);

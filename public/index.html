@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>局域网 P2P 聊天室</title>
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
 <header>
@@ -75,6 +75,7 @@
         <button id="bgClearBtn">移除背景</button>
       </div>
     </div>
+    <button id="dmDevice" title="私聊设备" aria-label="私聊设备" aria-haspopup="dialog" aria-controls="dmPanel"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg></button>
     <input type="file" id="imgInput" accept="image/*" hidden>
     <input type="file" id="fileInput" hidden>
     <input type="file" id="bgInput" accept="image/*" hidden>
@@ -89,6 +90,18 @@
     <button id="send">发送</button>
   </div>
 </footer>
+<dialog id="dmPanel" aria-labelledby="dmTitle">
+  <h3 id="dmTitle">私聊设备</h3>
+  <p id="dmStatus" role="status"></p>
+  <p>仅管理本机，尚不能收发私聊。请只在可信站点操作。遗忘口令或清除站点数据后，设备无法恢复。</p>
+  <section id="dmKeys" hidden>
+    <label for="dmMaster">私聊身份公钥</label><output id="dmMaster"></output>
+    <label for="dmKey">本机设备公钥</label><output id="dmKey"></output>
+  </section>
+  <input id="dmPassword" type="password" aria-label="设备口令" placeholder="独立设备口令，至少 12 位" autocomplete="off" maxlength="256">
+  <input id="dmRepeat" type="password" aria-label="再次输入设备口令" placeholder="再次输入设备口令" autocomplete="off" maxlength="256">
+  <div><button id="dmClose">关闭</button><button id="dmAction" disabled>创建设备</button></div>
+</dialog>
 <div id="feedConfigModal" class="hidden">
   <div class="fcm-box">
     <div class="fcm-title">频道新闻源配置（#<span id="fcmChannel"></span>）</div>
@@ -144,5 +157,6 @@
 <script src="ed25519.js"></script>
 <script src="protocol.js"></script>
 <script src="client.js?v=6"></script>
+<script type="module" src="dm-device.js"></script>
 </body>
 </html>
