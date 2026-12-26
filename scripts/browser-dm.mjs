@@ -13,6 +13,7 @@ assert(process.argv[2], 'usage: node scripts/browser-dm.mjs <temporary npm prefi
 const sdk = join(process.argv[2], 'node_modules/@matrix-org/matrix-sdk-crypto-wasm');
 assert.equal(JSON.parse(await readFile(join(sdk, 'package.json'))).version, '19.3.1');
 const assets = new Map([['/', ['text/html', '<!doctype html><title>DM test</title>']]]);
+assets.set('/dm-directory.js', ['text/javascript', await readFile(new URL('../public/dm-directory.js', import.meta.url))]);
 for (const file of ['index.mjs', 'pkg/matrix_sdk_crypto_wasm_bg.js', 'pkg/matrix_sdk_crypto_wasm_bg.wasm']) {
   assets.set('/' + file, [file.endsWith('.wasm') ? 'application/wasm' : 'text/javascript', await readFile(join(sdk, file))]);
 }
@@ -57,7 +58,8 @@ async function device(name, action, input = null) {
         await sdk.initAsync();
         const machine = await sdk.OlmMachine.initialize(new sdk.UserId('@${name}:test.invalid'),
           new sdk.DeviceId('${name}'), 'test-store', 'synthetic-test-only');
-        try { return await (${action})(sdk, machine, ${JSON.stringify(input)}, ${checkDirectory}); }
+        const { signDirectory } = await import('/dm-directory.js');
+        try { return await (${action})(sdk, machine, ${JSON.stringify(input)}, ${openTrust}, signDirectory); }
         finally { machine.close(); }
       })()`, awaitPromise: true, returnByValue: true,
     }, sessionId);
@@ -112,14 +114,8 @@ async function receive(sdk, machine, packet) {
 }
 
 // Single synthetic sender. Revision and first fingerprint are trusted fixture inputs.
-async function checkDirectory(id, revision, snapshot, initialPin) {
-  if (!Number.isSafeInteger(revision) || revision < 1) throw Error('invalid revision');
-  const master = Object.values(snapshot.master_keys[id]?.keys ?? {});
-  const fingerprint = master.length === 1 ? master[0] : null;
-  const canonical = JSON.stringify(snapshot, (_, value) => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
-    return Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]]));
-  });
+async function openTrust(id, envelope, initialPin, now, replace = false) {
+  const { checkDirectory } = await import('/dm-directory.js');
   const db = await new Promise((resolve, reject) => {
     const open = indexedDB.open('dm-test-trust', 1);
     open.onupgradeneeded = () => open.result.createObjectStore('contacts');
@@ -127,30 +123,11 @@ async function checkDirectory(id, revision, snapshot, initialPin) {
     open.onerror = () => reject(open.error);
   });
   try {
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction('contacts', 'readwrite');
-      const store = tx.objectStore('contacts');
-      const get = store.get(id);
-      let reason, pin;
-      get.onsuccess = () => {
-        const last = get.result;
-        pin = last ? last.pin : initialPin;
-        if (!pin) reason = 'verification required';
-        else if (fingerprint !== pin) {
-          reason = 'identity mismatch';
-          if (last && !last.blocked) store.put({ ...last, blocked: true }, id);
-        } else if (last && revision < last.revision) reason = 'stale directory';
-        else if (last && revision === last.revision && canonical !== last.canonical) reason = 'directory conflict';
-        else if (last?.blocked) reason = 'verification required';
-        else if (!last || revision > last.revision) store.put({ pin, revision, canonical }, id);
-      };
-      tx.onabort = () => reject(tx.error ?? Error('trust transaction aborted'));
-      tx.oncomplete = () => reason ? reject(Error(reason)) : resolve(pin);
-    });
+    return await checkDirectory(db, id, envelope, initialPin, () => now, replace);
   } finally { db.close(); }
 }
 
-async function pairing(sdk, primary, input, checkDirectory) {
+async function pairing(sdk, primary, input, trust, signDirectory) {
   const user = () => new sdk.UserId('@primary:test.invalid');
   const secondary = await sdk.OlmMachine.initialize(user(), new sdk.DeviceId('secondary'));
   const sender = await sdk.OlmMachine.initialize(new sdk.UserId('@sender:test.invalid'), new sdk.DeviceId('sender'));
@@ -186,9 +163,22 @@ async function pairing(sdk, primary, input, checkDirectory) {
     // Simulate an out-of-band fingerprint check, independent of later directory updates.
     const initialPin = Object.values(keys.master_key.keys)[0];
     let revision = 1;
+    let now = 99;
+    let expiresAt = 100;
+    let altered;
+    let replay;
+    async function issue(version) {
+      const { user_signing_keys, ...snapshot } = directory;
+      return signDirectory(primary, version, expiresAt, snapshot);
+    }
     async function sendBatch(body, original) {
-      const { user_signing_keys, ...publicDirectory } = directory;
-      const pinned = await checkDirectory(id, revision, publicDirectory, revision === 1 ? initialPin : undefined);
+      const envelope = replay ?? await issue(revision);
+      if (altered) {
+        const received = JSON.parse(envelope.payload);
+        altered(received);
+        envelope.payload = JSON.stringify(received);
+      }
+      const { pin: pinned, snapshot: publicDirectory } = await trust(id, envelope, revision === 1 ? initialPin : undefined, now);
       const query = sender.queryKeysForUsers([user()]);
       await sender.markRequestAsSent(query.id, query.type, JSON.stringify(publicDirectory));
       const identity = await sender.getIdentity(user());
@@ -210,6 +200,9 @@ async function pairing(sdk, primary, input, checkDirectory) {
       }
       return Object.freeze(packets);
     }
+    const first = await issue(revision);
+    const result = await trust(id, first, undefined, now).then(() => 'allowed', error => error.message);
+    if (result !== 'verification required') throw Error('first contact accepted without fingerprint');
     const before = await sendBatch('before');
     if (before.secondary) throw Error('unpaired device received history');
     async function deliver(machine, request, now = Date.now()) {
@@ -297,37 +290,60 @@ async function pairing(sdk, primary, input, checkDirectory) {
         throw Error(`delivery continued: ${reason}`);
       }
     }
+    for (altered of [
+      value => { value.revision++; },
+      value => { value.expiresAt++; },
+      value => { value.snapshot.device_keys[id] = {}; },
+      value => { value.id = '@other:test.invalid'; },
+    ]) await expectStopped('invalid directory signature');
+    altered = undefined;
+    now = expiresAt;
+    await expectStopped('expired directory');
+    expiresAt++;
+    await expectStopped('directory conflict');
+    revision++;
+    if (!(await sendBatch('renewed', after)).primary) throw Error('renewal failed');
     const current = structuredClone(directory);
     Object.assign(directory, paired);
-    revision = 2;
+    revision--;
     await expectStopped('stale directory');
-    revision = 3;
+    revision++;
     await expectStopped('directory conflict');
     Object.assign(directory, current);
     const control = await sender.bootstrapCrossSigning(true);
     const controlKey = JSON.parse(control.uploadSigningKeysRequest.body).master_key;
     const controlId = controlKey.user_id;
     const controlSnapshot = { master_keys: { [controlId]: controlKey } };
-    await checkDirectory(controlId, 1, controlSnapshot, Object.values(controlKey.keys)[0]);
+    const signedControl = await signDirectory(sender, 1, expiresAt, controlSnapshot);
+    await trust(controlId, signedControl, Object.values(controlKey.keys)[0], now);
+    altered = value => { value.snapshot.master_keys[id] = { ...controlKey, user_id: id }; };
+    await expectStopped('invalid directory signature');
+    altered = undefined;
+    if (!(await sendBatch('unchanged', after)).primary) throw Error('invalid signature locked trusted contact');
+    const versions = await Promise.all([revision - 1, revision, revision + 1].map(issue));
     const replacement = await primary.bootstrapCrossSigning(true);
     const changed = JSON.parse(replacement.uploadSigningKeysRequest.body);
     directory.master_keys[id] = changed.master_key;
     directory.self_signing_keys[id] = changed.self_signing_key;
     await expectStopped('identity mismatch');
-    directory.master_keys[id] = keys.master_key;
-    directory.self_signing_keys[id] = keys.self_signing_key;
+    replay = versions[1];
     await expectStopped('verification required');
-    const { user_signing_keys, ...snapshot } = directory;
-    return { id, revision, snapshot, controlId, controlSnapshot };
+    return { id, versions, controlId, signedControl, controlPin: Object.values(controlKey.keys)[0], now,
+      next: await issue(1), nextPin: Object.values(changed.master_key.keys)[0] };
   } finally { sender.close(); secondary.close(); }
 }
 
-async function restoredTrust(sdk, machine, { id, revision, snapshot, controlId, controlSnapshot }, checkDirectory) {
-  const pin = await checkDirectory(controlId, 1, controlSnapshot);
-  if (pin !== Object.values(controlSnapshot.master_keys[controlId].keys)[0]) throw Error('missing control identity');
+async function restoredTrust(sdk, machine, { id, versions, controlId, signedControl, controlPin, now, next, nextPin }, trust) {
+  const { pin } = await trust(controlId, signedControl, undefined, now);
+  if (pin !== controlPin) throw Error('missing control identity');
   const outcomes = [];
-  for (const version of [revision - 1, revision, revision + 1]) {
-    try { await checkDirectory(id, version, snapshot); outcomes.push('allowed'); }
+  for (const envelope of versions) {
+    try { await trust(id, envelope, undefined, now); outcomes.push('allowed'); }
+    catch (error) { outcomes.push(error.message); }
+  }
+  for (const [envelope, fingerprint, replace] of [[next, nextPin, false], [next, controlPin, true],
+    [next, nextPin, true], [versions[2], undefined, false], [next, undefined, false]]) {
+    try { outcomes.push((await trust(id, envelope, fingerprint, now, replace)).pin === nextPin ? 'new' : 'old'); }
     catch (error) { outcomes.push(error.message); }
   }
   return outcomes;
@@ -339,8 +355,9 @@ try {
   const state = await device('primary', pairing);
   assert(state, 'secondary not verified after pairing');
   assert.deepEqual(await device('primary', restoredTrust, state),
-    ['stale directory', 'verification required', 'verification required']);
-  console.log('PASS synthetic directory rollback, conflict and persistent identity lock after Chrome restart');
+    ['stale directory', 'verification required', 'verification required', 'identity mismatch', 'identity mismatch',
+      'new', 'retired identity', 'new']);
+  console.log('PASS SDK master signatures, independent pin, directory tampering, expiry, renewal, rollback, conflict and persistent identity lock after Chrome restart');
   console.log('PASS fixture invite expiry and dedup, SDK QR cancellation and trust sync, synthetic recipients and retries');
   const bundle = await device('bob', publish);
   const home = openDirectory(join(root, 'home.db'));

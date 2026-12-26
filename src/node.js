@@ -5,6 +5,9 @@ import { extname, resolve, join, sep } from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
 import { fileURLToPath } from "node:url";
 import { createRelay } from "./relay.js";
+import { createDirectoryService } from './dm-directory.js';
+import { createMailService } from './dm-mail.js';
+import { createPairService } from './dm-pair.js';
 import { createHistory, pendingRecall } from "./history.js";
 import { createHistorySync, recallProof } from './history.sync.js';
 import { createChannelLock } from "./channelLock.js";
@@ -1315,9 +1318,22 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
     },
   });
 
+  const directory = createDirectoryService(dataDir, self.id);
+  const mail = createMailService(dataDir, self.id, directory.lookup);
+  const pair = createPairService(dataDir, self.id, directory.lookup);
   const handler = (req, res) => {
     const url = (req.url === "/" ? "/index.html" : req.url).split("?")[0];
 
+    if (url === '/dm/v1/directory') return directory(req, res);
+    if (url === '/dm/v1/mail') return mail(req, res);
+    if (url === '/dm/v1/pair') return pair(req, res);
+    if (tlsOpts && (url === '/dm-sdk/qr.mjs' || url === '/dm-sdk/jsQR.js')) {
+      const file = url.endsWith('.mjs') ? 'qrcode-generator/dist/qrcode.mjs' : 'jsqr/dist/jsQR.js';
+      createReadStream(new URL('../node_modules/' + file, import.meta.url))
+        .on('error', () => { if (!res.headersSent) res.writeHead(404); res.end(); })
+        .once('open', () => res.writeHead(200, { 'Content-Type': 'text/javascript' })).pipe(res);
+      return;
+    }
     if (url.startsWith('/dm-sdk/')) {
       const name = url.slice('/dm-sdk/'.length);
       if (!tlsOpts || !dmAssets.has(name)) return res.writeHead(404).end();
@@ -1714,6 +1730,7 @@ export async function startNode({ cfg, dataDir = "data", publicDir = "public", s
         protocol: tlsOpts ? "https" : "http",
         history,
         close() {
+          mail.close();
           clearInterval(countTimer);
           clearInterval(cleanupTimer);
           clearInterval(versionTimer);

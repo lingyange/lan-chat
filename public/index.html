@@ -93,11 +93,32 @@
 <dialog id="dmPanel" aria-labelledby="dmTitle">
   <h3 id="dmTitle">私聊设备</h3>
   <p id="dmStatus" role="status"></p>
-  <p>仅管理本机，尚不能收发私聊。请只在可信站点操作。遗忘口令或清除站点数据后，设备无法恢复。</p>
+  <p>同节点加密文字私聊。请只在可信站点操作。遗忘口令或清除站点数据后，设备无法恢复。</p>
   <section id="dmKeys" hidden>
     <label for="dmMaster">私聊身份公钥</label><output id="dmMaster"></output>
     <label for="dmKey">本机设备公钥</label><output id="dmKey"></output>
+    <button id="dmExport">生成本机公开目录</button>
+    <label><input type="checkbox" id="dmSync">解锁时向本节点发布公开目录并同步已核验联系人</label>
+    <p id="dmSyncStatus" role="status"></p>
+    <section id="dmRestore" hidden>
+      <p id="dmRestoreInfo"></p>
+      <button type="button" id="dmRestoreConfirm">确认仅保留本机并重新签发</button>
+      <button type="button" id="dmRestoreCancel">取消</button>
+    </section>
+    <section id="dmMail"></section>
+    <section id="dmPair"></section>
+    <textarea id="dmOutgoing" readonly hidden aria-label="本机公开目录" rows="3"></textarea>
+    <h4>核验联系人</h4>
+    <label for="dmIncoming">粘贴对方的公开目录</label>
+    <textarea id="dmIncoming" rows="3" maxlength="65536" autocomplete="off" spellcheck="false"></textarea>
+    <label for="dmPin">首次或身份变更时，请当面或通过另一可信渠道核对身份公钥，不要从目录中提取。</label>
+    <input id="dmPin" placeholder="对方的私聊身份公钥" maxlength="44" autocomplete="off" spellcheck="false">
+    <button id="dmVerify">核验目录</button>
+    <button id="dmReplace" hidden>已独立核对，确认更换身份</button>
+    <p id="dmResult" role="status"></p>
   </section>
+  <input id="dmJoinCode" hidden aria-label="已有设备邀请码" placeholder="加入已有身份时填写邀请码，否则留空" autocomplete="off" spellcheck="false" maxlength="43">
+  <section id="dmJoin"></section>
   <input id="dmPassword" type="password" aria-label="设备口令" placeholder="独立设备口令，至少 12 位" autocomplete="off" maxlength="256">
   <input id="dmRepeat" type="password" aria-label="再次输入设备口令" placeholder="再次输入设备口令" autocomplete="off" maxlength="256">
   <div><button id="dmClose">关闭</button><button id="dmAction" disabled>创建设备</button></div>

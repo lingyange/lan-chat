@@ -63,9 +63,23 @@ button.fav { margin-left: 8px; cursor: pointer; background: none; border: none; 
 #dmPanel p { font-size: 14px; line-height: 1.5; }
 #dmStatus { color: #08675f; font-weight: 600; }
 #dmKeys label { font-size: 13px; color: #475f64; }
+#dmKeys textarea { display: block; width: 100%; margin: 6px 0 12px; padding: 8px; border: 1px solid #bccdca; border-radius: 6px; resize: vertical; font: 14px monospace; }
+#dmKeys textarea[hidden] { display: none; }
+#dmKeys h4 { margin: 16px 0 8px; }
+#dmKeys #dmReplace { background: #943921; color: white; margin-top: 8px; }
+#dmResult { overflow-wrap: anywhere; }
 #dmKeys output { display: block; margin: 4px 0 12px; font: 14px monospace; overflow-wrap: anywhere; user-select: all; }
 #dmPanel input { width: 100%; margin-bottom: 10px; padding: 10px; border: 1px solid #bccdca; border-radius: 6px; font-size: 16px; }
-#dmPanel div { display: flex; justify-content: flex-end; gap: 10px; margin-top: 12px; }
+#dmPanel > div { display: flex; justify-content: flex-end; gap: 10px; margin-top: 12px; }
+#dmPanel input[type=checkbox] { width: auto; margin-right: 6px; }
+#dmPanel :is(select,video,canvas,textarea) { max-width: 100%; box-sizing: border-box; }
+#dmPanel :is(#dmText,#dmRecipient) { width: 100%; padding: 8px; border: 1px solid #bccdca; border-radius: 6px; }
+#dmMessages { max-height: 32vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+#dmPanel section { overflow-wrap: anywhere; }
+#dmPanel #dmSend { background: #16655a; color: white; }
+#dmPanel #dmRestoreConfirm { background: #983f24; color: white; }
+#dmPanel button:disabled { opacity: .55; }
+#dmPanel #dmQR { display: block; margin: auto; image-rendering: pixelated; }
 #dmPanel button { border: 0; border-radius: 8px; padding: 10px 16px; cursor: pointer; }
 #dmAction:enabled { color: white; background: #08675f; }
 #emojiPanel { left: 0; width: 380px; display: flex; flex-direction: column; gap: 4px; }
